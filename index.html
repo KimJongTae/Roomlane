@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>회의실 예약 · 일간 시간표</title>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css"
+  />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left: Daily Timetable -->
+    <main class="schedule-card" aria-label="일간 회의실 시간표">
+      <header class="schedule-header">
+        <div class="schedule-header-left">
+          <h1 class="schedule-title">일간 시간표</h1>
+          <span id="reservationCount" class="schedule-count">예약 5건</span>
+          <span id="overlapBadge" class="overlap-summary-pill" hidden></span>
+        </div>
+        <div class="schedule-hours" aria-label="운영 시간">09:00 — 17:00</div>
+      </header>
+
+      <div class="schedule-scroll">
+        <div class="schedule-grid-wrapper">
+          <!-- Room Headers -->
+          <div class="room-header-row" role="row">
+            <div class="time-corner" aria-hidden="true"></div>
+            <div class="room-header-cell" role="columnheader">
+              <span class="room-dot room-dot--A" aria-hidden="true"></span>
+              <span>회의실 A</span>
+            </div>
+            <div class="room-header-cell" role="columnheader">
+              <span class="room-dot room-dot--B" aria-hidden="true"></span>
+              <span>회의실 B</span>
+            </div>
+            <div class="room-header-cell" role="columnheader">
+              <span class="room-dot room-dot--C" aria-hidden="true"></span>
+              <span>회의실 C</span>
+            </div>
+          </div>
+
+          <!-- Timetable Grid Body -->
+          <div class="schedule-body">
+            <div id="timeAxis" class="time-axis" aria-hidden="true"></div>
+
+            <div class="room-column" data-room="A" aria-label="회의실 A 시간표">
+              <div class="slots-layer" data-slots-for="A"></div>
+              <div class="events-layer" data-events-for="A"></div>
+            </div>
+
+            <div class="room-column" data-room="B" aria-label="회의실 B 시간표">
+              <div class="slots-layer" data-slots-for="B"></div>
+              <div class="events-layer" data-events-for="B"></div>
+            </div>
+
+            <div class="room-column" data-room="C" aria-label="회의실 C 시간표">
+              <div class="slots-layer" data-slots-for="C"></div>
+              <div class="events-layer" data-events-for="C"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Right: New Reservation Panel -->
+    <aside class="sidebar" aria-label="새 예약 등록">
+      <section class="booking-card">
+        <header class="booking-header">
+          <h2 class="booking-title">새 예약</h2>
+          <svg
+            class="booking-header-icon"
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="3" y="5" width="18" height="14" rx="2.5"></rect>
+            <line x1="3" y1="10" x2="21" y2="10"></line>
+          </svg>
+        </header>
+
+        <form id="bookingForm" class="booking-form" novalidate>
+          <!-- Room Segmented Selector -->
+          <div class="form-field">
+            <label class="field-label" id="roomGroupLabel">회의실</label>
+            <div class="room-selector" role="radiogroup" aria-labelledby="roomGroupLabel">
+              <button
+                type="button"
+                class="room-btn is-selected"
+                data-room-select="A"
+                role="radio"
+                aria-checked="true"
+              >A</button>
+              <button
+                type="button"
+                class="room-btn"
+                data-room-select="B"
+                role="radio"
+                aria-checked="false"
+              >B</button>
+              <button
+                type="button"
+                class="room-btn"
+                data-room-select="C"
+                role="radio"
+                aria-checked="false"
+              >C</button>
+            </div>
+          </div>
+
+          <!-- Meeting Title -->
+          <div class="form-field">
+            <label class="field-label" for="titleSelect">회의명</label>
+            <div class="select-wrap">
+              <select id="titleSelect" class="field-select" name="title">
+                <option value="기획 회의" selected>기획 회의</option>
+                <option value="제품 리뷰">제품 리뷰</option>
+                <option value="팀 체크인">팀 체크인</option>
+                <option value="디자인 워크숍">디자인 워크숍</option>
+                <option value="콘텐츠 회의">콘텐츠 회의</option>
+                <option value="주간 회고">주간 회고</option>
+                <option value="스프린트 미팅">스프린트 미팅</option>
+                <option value="고객 미팅">고객 미팅</option>
+                <option value="__custom__">직접 입력...</option>
+              </select>
+            </div>
+            <input
+              id="titleCustomInput"
+              class="field-input"
+              type="text"
+              placeholder="회의명을 입력하세요"
+              maxlength="40"
+              hidden
+            />
+          </div>
+
+          <!-- Start / End Time -->
+          <div class="form-row-two">
+            <div class="form-field">
+              <label class="field-label" for="startTimeSelect">시작 시각</label>
+              <div class="select-wrap">
+                <select id="startTimeSelect" class="field-select" name="startTime"></select>
+              </div>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="endTimeSelect">종료 시각</label>
+              <div class="select-wrap">
+                <select id="endTimeSelect" class="field-select" name="endTime"></select>
+              </div>
+            </div>
+          </div>
+
+          <!-- Booker -->
+          <div class="form-field">
+            <label class="field-label" for="bookerSelect">예약자</label>
+            <div class="select-wrap">
+              <select id="bookerSelect" class="field-select" name="booker">
+                <option value="이영희" selected>이영희</option>
+                <option value="김철수">김철수</option>
+                <option value="박지민">박지민</option>
+                <option value="최유진">최유진</option>
+                <option value="오수진">오수진</option>
+                <option value="정민호">정민호</option>
+                <option value="한서연">한서연</option>
+                <option value="__custom__">직접 입력...</option>
+              </select>
+            </div>
+            <input
+              id="bookerCustomInput"
+              class="field-input"
+              type="text"
+              placeholder="예약자 이름을 입력하세요"
+              maxlength="20"
+              hidden
+            />
+          </div>
+
+          <!-- Non-blocking overlap status or validation message -->
+          <div id="formNotice" class="form-notice" role="status" aria-live="polite" hidden></div>
+
+          <button type="submit" id="submitBtn" class="submit-btn">
+            <span>예약 등록</span>
+            <span class="submit-plus" aria-hidden="true">+</span>
+          </button>
+        </form>
+      </section>
+
+      <footer class="sidebar-footer">
+        <span class="footer-note">촬영용 더미 데이터</span>
+        <button type="button" id="resetBtn" class="reset-btn" title="초기 더미 데이터로 되돌리기">
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+            <path d="M3 3v5h5"></path>
+          </svg>
+          <span>초기화</span>
+        </button>
+      </footer>
+    </aside>
+  </div>
+
+  <!-- Reservation Detail Modal -->
+  <div id="detailModalBackdrop" class="modal-backdrop" hidden>
+    <div
+      id="detailModal"
+      class="modal-card"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="modalTitle"
+    >
+      <div class="modal-header">
+        <div class="modal-room-pill" id="modalRoomPill"></div>
+        <button type="button" id="modalCloseBtn" class="modal-close-btn" aria-label="닫기">
+          &times;
+        </button>
+      </div>
+      <h3 id="modalTitle" class="modal-title"></h3>
+      <dl class="modal-meta">
+        <div class="modal-meta-row">
+          <dt>시간</dt>
+          <dd id="modalTime"></dd>
+        </div>
+        <div class="modal-meta-row">
+          <dt>예약자</dt>
+          <dd id="modalBooker"></dd>
+        </div>
+        <div class="modal-meta-row" id="modalOverlapRow" hidden>
+          <dt>중복 예약</dt>
+          <dd id="modalOverlapInfo"></dd>
+        </div>
+      </dl>
+      <div class="modal-actions">
+        <button type="button" id="modalDuplicateBtn" class="btn-secondary">같은 시간 중복 예약</button>
+        <button type="button" id="modalDeleteBtn" class="btn-danger">예약 삭제</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast feedback -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="layout.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
