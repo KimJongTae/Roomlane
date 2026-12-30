@@ -251,8 +251,16 @@ function parseSelectOptions(htmlText, selectId) {
   return opts;
 }
 
+function parseElementText(htmlText, id) {
+  const re = new RegExp(`id="${id}"[^>]*>([^<]*)<`);
+  const match = re.exec(htmlText);
+  return match ? match[1] : '';
+}
+
 function createFakeDocument(htmlText) {
   const root = new FakeElement('div', { id: '__root__' });
+  const body = new FakeElement('body');
+  root.appendChild(body);
   const byId = new Map();
 
   const register = (el) => {
@@ -266,17 +274,20 @@ function createFakeDocument(htmlText) {
     return el;
   };
 
-  add(root, 'span', { id: 'reservationCount' });
-  add(root, 'span', { id: 'overlapBadge', hidden: true });
-  add(root, 'div', { id: 'timeAxis' });
+  add(body, 'span', { id: 'reservationCount', textContent: parseElementText(htmlText, 'reservationCount') });
+  add(body, 'span', { id: 'overlapBadge', hidden: true });
+  if (htmlText.includes('id="readOnlyBadge"')) {
+    add(body, 'span', { id: 'readOnlyBadge', textContent: parseElementText(htmlText, 'readOnlyBadge'), hidden: true });
+  }
+  add(body, 'div', { id: 'timeAxis' });
 
   for (const roomId of ['A', 'B', 'C']) {
-    const col = add(root, 'div', { dataset: { room: roomId } });
+    const col = add(body, 'div', { dataset: { room: roomId } });
     add(col, 'div', { dataset: { slotsFor: roomId } });
     add(col, 'div', { dataset: { eventsFor: roomId } });
   }
 
-  const form = add(root, 'form', { id: 'bookingForm' });
+  const form = add(body, 'form', { id: 'bookingForm' });
   for (const roomId of ['A', 'B', 'C']) {
     add(form, 'button', {
       type: 'button',
@@ -303,10 +314,16 @@ function createFakeDocument(htmlText) {
 
   add(form, 'input', { id: 'bookerCustomInput', hidden: true });
   add(form, 'div', { id: 'formNotice', hidden: true });
+  if (htmlText.includes('id="storageBlockActions"')) {
+    const actions = add(form, 'div', { id: 'storageBlockActions', hidden: true });
+    if (htmlText.includes('id="backupDataBtn"')) {
+      add(actions, 'button', { id: 'backupDataBtn', type: 'button', textContent: parseElementText(htmlText, 'backupDataBtn') });
+    }
+  }
   add(form, 'button', { id: 'submitBtn', type: 'submit' });
-  add(root, 'button', { id: 'resetBtn', type: 'button' });
+  add(body, 'button', { id: 'resetBtn', type: 'button' });
 
-  const backdrop = add(root, 'div', { id: 'detailModalBackdrop', hidden: true });
+  const backdrop = add(body, 'div', { id: 'detailModalBackdrop', hidden: true });
   add(backdrop, 'div', { id: 'modalRoomPill' });
   add(backdrop, 'h3', { id: 'modalTitle' });
   add(backdrop, 'dd', { id: 'modalTime' });
@@ -318,12 +335,13 @@ function createFakeDocument(htmlText) {
     add(backdrop, 'button', { id: 'modalDuplicateBtn', type: 'button' });
   }
   add(backdrop, 'button', { id: 'modalDeleteBtn', type: 'button' });
-  add(root, 'div', { id: 'toast', hidden: true });
+  add(body, 'div', { id: 'toast', hidden: true });
 
   const docListeners = new Map();
 
   return {
     root,
+    body,
     visibilityState: 'visible',
     getElementById(id) {
       return byId.get(id) || null;
@@ -359,6 +377,7 @@ export function createBrowserOrigin({
   deliverBroadcastEvents = true,
   lockDelayMs = 0,
   idbTxDelayMs = 0,
+  idbReadDelayMs = 0,
 } = {}) {
   const store = new Map();
   const idbDatabases = new Map();
@@ -366,6 +385,7 @@ export function createBrowserOrigin({
   const broadcastChannels = new Map();
   const lockQueues = new Map();
   const pendingOps = new Set();
+  const blockedLateHandles = [];
 
   let autoDeliverStorage = deliverStorageEvents;
   let autoDeliverBroadcast = deliverBroadcastEvents;
@@ -375,6 +395,7 @@ export function createBrowserOrigin({
   let idbOpenError = null;
   let idbWriteError = null;
   let idbReadError = null;
+  let nextReadDelayMs = idbReadDelayMs;
 
   const htmlText = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
   const layoutSource = fs.readFileSync(path.join(ROOT_DIR, 'layout.js'), 'utf8');
@@ -393,16 +414,57 @@ export function createBrowserOrigin({
         name: dbName,
         version: 0,
         stores: new Map(),
+        openHandles: new Set(),
         txQueue: Promise.resolve(),
       });
     }
     return idbDatabases.get(dbName);
   }
 
+  function deleteIdbDatabaseState(dbName) {
+    const existing = idbDatabases.get(dbName);
+    if (existing) {
+      for (const handle of [...existing.openHandles]) {
+        if (typeof handle.onversionchange === 'function') {
+          try {
+            handle.onversionchange({ oldVersion: existing.version, newVersion: null, target: handle });
+          } catch {
+            // Ignore handler errors
+          }
+        }
+      }
+      for (const handle of [...existing.openHandles]) {
+        handle._deleted = true;
+      }
+      idbDatabases.delete(dbName);
+    }
+  }
+
   function createFakeIndexedDB({ mode = 'normal', openError = null } = {}) {
     if (mode === 'unavailable') return undefined;
 
     return {
+      deleteDatabase(dbName) {
+        const req = {
+          result: undefined,
+          error: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        const op = new Promise((resolve) => {
+          setTimeout(() => {
+            deleteIdbDatabaseState(dbName);
+            if (typeof req.onsuccess === 'function') {
+              req.onsuccess({ target: req });
+            }
+            resolve();
+          }, 0);
+        });
+        trackOp(op);
+        return req;
+      },
+
       open(dbName, version = 1) {
         if (mode === 'throw') {
           const err = openError || new Error('SecurityError: IndexedDB access denied');
@@ -434,6 +496,9 @@ export function createBrowserOrigin({
             const dbState = getOrCreateDbState(dbName);
             const dbHandle = {
               name: dbName,
+              _closed: false,
+              _deleted: false,
+              _closeCount: 0,
               get version() {
                 return dbState.version;
               },
@@ -450,14 +515,33 @@ export function createBrowserOrigin({
                 }
                 return {};
               },
-              close() {},
+              close() {
+                this._closed = true;
+                this._closeCount += 1;
+                dbState.openHandles.delete(this);
+              },
               transaction(storeNames, txMode = 'readonly') {
+                if (this._closed || this._deleted) {
+                  throw Object.assign(
+                    new Error('InvalidStateError: The database connection is closing.'),
+                    { name: 'InvalidStateError' }
+                  );
+                }
                 const names = Array.isArray(storeNames) ? storeNames : [storeNames];
                 for (const name of names) {
                   if (!dbState.stores.has(name)) {
                     throw new Error(`Object store not found: ${name}`);
                   }
                 }
+
+                const assertActive = (tx) => {
+                  if (!tx._active) {
+                    throw Object.assign(
+                      new Error('TransactionInactiveError: The transaction has finished or is no longer active.'),
+                      { name: 'TransactionInactiveError' }
+                    );
+                  }
+                };
 
                 const tx = {
                   mode: txMode,
@@ -466,10 +550,12 @@ export function createBrowserOrigin({
                   onerror: null,
                   onabort: null,
                   _aborted: false,
+                  _active: true,
                   _ops: [],
                   _started: false,
                   abort() {
                     this._aborted = true;
+                    this._active = false;
                   },
                   objectStore(storeName) {
                     if (!names.includes(storeName)) {
@@ -477,11 +563,13 @@ export function createBrowserOrigin({
                     }
                     return {
                       get(key) {
+                        assertActive(tx);
                         const r = { result: undefined, error: null, onsuccess: null, onerror: null };
                         tx._ops.push({ type: 'get', storeName, key, req: r });
                         return r;
                       },
                       put(value, key) {
+                        assertActive(tx);
                         if (txMode !== 'readwrite') {
                           throw new Error('ReadOnlyError');
                         }
@@ -490,6 +578,7 @@ export function createBrowserOrigin({
                         return r;
                       },
                       delete(key) {
+                        assertActive(tx);
                         if (txMode !== 'readwrite') {
                           throw new Error('ReadOnlyError');
                         }
@@ -501,13 +590,17 @@ export function createBrowserOrigin({
                   },
                 };
 
+                // End synchronous creation turn just like real IndexedDB auto-commit
+                queueMicrotask(() => {
+                  tx._active = false;
+                });
+
+                const readDelayForThisTx = txMode === 'readonly' ? nextReadDelayMs : 0;
+
                 // Serialize readwrite transactions strictly across all tabs (atomic per origin)
                 const runTx = async () => {
-                  if (idbTxDelayMs > 0) {
-                    await new Promise((r) => setTimeout(r, idbTxDelayMs));
-                  }
-
-                  // Snapshot staging maps for transactional rollback on abort/error
+                  // Snapshot staging maps BEFORE optional readonly delivery delay so boot-vs-mutation races
+                  // can faithfully simulate a stale read resolving after a newer local mutation commits.
                   const staged = new Map();
                   for (const name of names) {
                     const orig = dbState.stores.get(name);
@@ -516,6 +609,13 @@ export function createBrowserOrigin({
                       copy.set(k, cloneValue(v));
                     }
                     staged.set(name, copy);
+                  }
+
+                  if (readDelayForThisTx > 0) {
+                    await new Promise((r) => setTimeout(r, readDelayForThisTx));
+                  }
+                  if (idbTxDelayMs > 0) {
+                    await new Promise((r) => setTimeout(r, idbTxDelayMs));
                   }
 
                   try {
@@ -537,7 +637,12 @@ export function createBrowserOrigin({
                         }
                         step.req.result = map.has(step.key) ? cloneValue(map.get(step.key)) : undefined;
                         if (typeof step.req.onsuccess === 'function') {
-                          step.req.onsuccess({ target: step.req });
+                          tx._active = true;
+                          try {
+                            step.req.onsuccess({ target: step.req });
+                          } finally {
+                            tx._active = false;
+                          }
                         }
                       } else if (step.type === 'put') {
                         if (idbWriteError) {
@@ -552,7 +657,12 @@ export function createBrowserOrigin({
                         map.set(step.key, cloneValue(step.value));
                         step.req.result = step.key;
                         if (typeof step.req.onsuccess === 'function') {
-                          step.req.onsuccess({ target: step.req });
+                          tx._active = true;
+                          try {
+                            step.req.onsuccess({ target: step.req });
+                          } finally {
+                            tx._active = false;
+                          }
                         }
                       } else if (step.type === 'delete') {
                         if (idbWriteError) {
@@ -567,10 +677,17 @@ export function createBrowserOrigin({
                         map.delete(step.key);
                         step.req.result = undefined;
                         if (typeof step.req.onsuccess === 'function') {
-                          step.req.onsuccess({ target: step.req });
+                          tx._active = true;
+                          try {
+                            step.req.onsuccess({ target: step.req });
+                          } finally {
+                            tx._active = false;
+                          }
                         }
                       }
                     }
+
+                    tx._active = false;
 
                     if (tx._aborted) {
                       if (tx.error && typeof tx.onerror === 'function') {
@@ -593,6 +710,7 @@ export function createBrowserOrigin({
                       tx.oncomplete({ target: tx });
                     }
                   } catch (err) {
+                    tx._active = false;
                     tx.error = err;
                     tx._aborted = true;
                     if (typeof tx.onerror === 'function') {
@@ -604,20 +722,49 @@ export function createBrowserOrigin({
                   }
                 };
 
-                const scheduled = dbState.txQueue.then(
-                  () => new Promise((r) => setTimeout(r, 0)).then(runTx),
-                  () => new Promise((r) => setTimeout(r, 0)).then(runTx)
-                );
-                dbState.txQueue = scheduled.then(
-                  () => undefined,
-                  () => undefined
-                );
-                trackOp(scheduled);
+                if (txMode === 'readonly' && readDelayForThisTx > 0) {
+                  // Allow readonly delayed reads to run concurrently so boot-vs-mutation races can be tested
+                  const scheduled = new Promise((r) => setTimeout(r, 0)).then(runTx);
+                  trackOp(scheduled);
+                } else {
+                  const scheduled = dbState.txQueue.then(
+                    () => new Promise((r) => setTimeout(r, 0)).then(runTx),
+                    () => new Promise((r) => setTimeout(r, 0)).then(runTx)
+                  );
+                  dbState.txQueue = scheduled.then(
+                    () => undefined,
+                    () => undefined
+                  );
+                  trackOp(scheduled);
+                }
 
                 return tx;
               },
             };
 
+            if (mode === 'blocked-then-success') {
+              blockedLateHandles.push(dbHandle);
+              if (typeof req.onblocked === 'function') {
+                req.onblocked({ target: req });
+              }
+              setTimeout(() => {
+                dbState.openHandles.add(dbHandle);
+                req.result = dbHandle;
+                if (version > dbState.version) {
+                  dbState.version = version;
+                  if (typeof req.onupgradeneeded === 'function') {
+                    req.onupgradeneeded({ target: req });
+                  }
+                }
+                if (typeof req.onsuccess === 'function') {
+                  req.onsuccess({ target: req });
+                }
+                resolve();
+              }, 10);
+              return;
+            }
+
+            dbState.openHandles.add(dbHandle);
             req.result = dbHandle;
             if (version > dbState.version) {
               dbState.version = version;
@@ -745,6 +892,45 @@ export function createBrowserOrigin({
     const windowListeners = new Map();
     const timers = new Set();
     const createdChannels = [];
+    const blobStore = new Map();
+    const exportedFiles = [];
+    let blobSeq = 0;
+
+    const origCreateElement = document.createElement.bind(document);
+    document.createElement = (tag) => {
+      const el = origCreateElement(tag);
+      if (String(tag).toLowerCase() === 'a') {
+        const origClick = el.click.bind(el);
+        el.click = () => {
+          if (el.href && blobStore.has(el.href)) {
+            exportedFiles.push({
+              filename: el.download || '',
+              content: blobStore.get(el.href),
+            });
+          }
+          origClick();
+        };
+      }
+      return el;
+    };
+
+    const FakeBlob = class FakeBlob {
+      constructor(parts = [], options = {}) {
+        this._content = parts.map((p) => String(p)).join('');
+        this.type = options.type || '';
+      }
+    };
+
+    const FakeURL = {
+      createObjectURL(blob) {
+        const url = `blob:roomlane-${++blobSeq}`;
+        blobStore.set(url, blob && typeof blob._content === 'string' ? blob._content : String(blob ?? ''));
+        return url;
+      },
+      revokeObjectURL(url) {
+        blobStore.delete(url);
+      },
+    };
 
     const BaseBC = disableBroadcastChannel ? undefined : createBroadcastChannelClass();
     const WrappedBC = BaseBC
@@ -823,6 +1009,14 @@ export function createBrowserOrigin({
       async reset() {
         document.getElementById('resetBtn').click();
         await waitForLocks();
+      },
+      async setVisibility(state) {
+        document.visibilityState = state;
+        document.dispatchEvent({ type: 'visibilitychange' });
+        await waitForLocks();
+      },
+      getExports() {
+        return exportedFiles.map((e) => ({ ...e }));
       },
       getNotice() {
         const el = document.getElementById('formNotice');
@@ -913,6 +1107,8 @@ export function createBrowserOrigin({
       BroadcastChannel: WrappedBC,
       navigator: navigatorObj,
       CSS: { escape: (s) => String(s) },
+      Blob: FakeBlob,
+      URL: FakeURL,
       crypto: globalThis.crypto,
       Date,
       Math,
@@ -980,6 +1176,32 @@ export function createBrowserOrigin({
     },
     setIndexedDBReadError(err) {
       idbReadError = err;
+    },
+    setIndexedDBReadDelay(ms) {
+      nextReadDelayMs = ms;
+    },
+    async deleteIdbDatabase(dbName = 'roomlane_db_v1') {
+      deleteIdbDatabaseState(dbName);
+      await waitForLocks();
+    },
+    getBlockedLateHandles() {
+      return [...blockedLateHandles];
+    },
+    async triggerExternalStorageChange(key, newValue) {
+      const oldValue = store.has(key) ? store.get(key) : null;
+      if (newValue === null || newValue === undefined) {
+        store.delete(key);
+        for (const tab of tabs) {
+          tab._emitWindowEvent('storage', { key, oldValue, newValue: null });
+        }
+      } else {
+        const str = typeof newValue === 'string' ? newValue : JSON.stringify(newValue);
+        store.set(key, str);
+        for (const tab of tabs) {
+          tab._emitWindowEvent('storage', { key, oldValue, newValue: str });
+        }
+      }
+      await waitForLocks();
     },
     getRawStorage(key = 'roomlane_reservations_v1') {
       return store.has(key) ? store.get(key) : null;

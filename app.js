@@ -90,6 +90,7 @@
   // DOM References
   const reservationCountEl = document.getElementById('reservationCount');
   const overlapBadgeEl = document.getElementById('overlapBadge');
+  const readOnlyBadgeEl = document.getElementById('readOnlyBadge');
   const timeAxisEl = document.getElementById('timeAxis');
   const bookingForm = document.getElementById('bookingForm');
   const roomButtons = Array.from(document.querySelectorAll('[data-room-select]'));
@@ -100,6 +101,8 @@
   const bookerSelect = document.getElementById('bookerSelect');
   const bookerCustomInput = document.getElementById('bookerCustomInput');
   const formNoticeEl = document.getElementById('formNotice');
+  const storageBlockActionsEl = document.getElementById('storageBlockActions');
+  const backupDataBtn = document.getElementById('backupDataBtn');
   const submitBtn = document.getElementById('submitBtn');
   const resetBtn = document.getElementById('resetBtn');
 
@@ -121,11 +124,18 @@
   const TAB_ID = generateReservationId();
   let reservations = [];
   let appliedVersion = -1;
-  let storageBlock = null; // { code, message } when fail-closed
+  let appliedEpoch = null;
+  let lastCommitSeq = 0;
+  let latestRefreshSeq = 0;
+  let appliedRefreshSeq = 0;
+  let inFlightMutations = 0;
+  let pendingRemoteRefresh = false;
+  let storageBlock = null; // { code, message, backupSource?, backupRaw?, backupItems? } when fail-closed
   let selectedRoom = 'A';
   let activeModalId = null;
   let toastTimer = null;
   let suppressConflictSlotKey = null;
+  let suppressConflictReservationId = null;
   let isSubmitting = false;
   let isResetting = false;
   const deletingIds = new Set();
@@ -145,6 +155,105 @@
 
   function getCurrentSlotKey() {
     return `${selectedRoom}|${startTimeSelect.value}|${endTimeSelect.value}`;
+  }
+
+  function clearConflictSuppression() {
+    suppressConflictSlotKey = null;
+    suppressConflictReservationId = null;
+  }
+
+  function applyVersionState(epoch, version) {
+    if (typeof version !== 'number' || !Number.isFinite(version)) return;
+    const normalizedEpoch = typeof epoch === 'string' && epoch ? epoch : null;
+    if (normalizedEpoch !== appliedEpoch) {
+      appliedEpoch = normalizedEpoch;
+      appliedVersion = version;
+    } else {
+      appliedVersion = Math.max(appliedVersion, version);
+    }
+  }
+
+  function buildStorageBlock(info) {
+    if (!info) return null;
+    return {
+      code: info.code,
+      message: info.message,
+      backupSource: info.backupSource || null,
+      backupRaw: info.backupRaw !== undefined ? info.backupRaw : null,
+      backupItems: Array.isArray(info.backupItems) ? info.backupItems : null,
+    };
+  }
+
+  function syncMutationControlsState() {
+    const blocked = Boolean(storageBlock);
+    if (submitBtn) {
+      const submitDisabled = blocked || isSubmitting;
+      submitBtn.disabled = submitDisabled;
+      submitBtn.setAttribute('aria-disabled', String(submitDisabled));
+    }
+    if (resetBtn) {
+      const resetDisabled = blocked || isResetting;
+      resetBtn.disabled = resetDisabled;
+      resetBtn.setAttribute('aria-disabled', String(resetDisabled));
+    }
+    if (modalDeleteBtn) {
+      const modalDeleting = Boolean(activeModalId && deletingIds.has(activeModalId));
+      const modalDisabled = blocked || modalDeleting;
+      modalDeleteBtn.disabled = modalDisabled;
+      modalDeleteBtn.setAttribute('aria-disabled', String(modalDisabled));
+    }
+    if (readOnlyBadgeEl) {
+      readOnlyBadgeEl.hidden = !blocked;
+    }
+    if (storageBlockActionsEl) {
+      storageBlockActionsEl.hidden = !(storageBlock && storageBlock.backupSource);
+    }
+    const cardDeleteButtons = document.querySelectorAll('.event-delete-btn');
+    cardDeleteButtons.forEach((btn) => {
+      const card = btn.closest('.event-card');
+      const id = card ? card.dataset.id : '';
+      const disabled = blocked || Boolean(id && deletingIds.has(id));
+      btn.disabled = disabled;
+      btn.setAttribute('aria-disabled', String(disabled));
+    });
+  }
+
+  function exportBlockedDataBackup() {
+    if (!storageBlock || !storageBlock.backupSource) return;
+
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      source: storageBlock.backupSource,
+      reason: storageBlock.code,
+      raw: storageBlock.backupRaw,
+      reservations: storageBlock.backupItems,
+    };
+
+    try {
+      const json = JSON.stringify(payload, null, 2);
+      if (typeof Blob !== 'function' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+        showToast('현재 브라우저 환경에서 파일 다운로드를 지원하지 않습니다.');
+        return;
+      }
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `roomlane-backup-${storageBlock.backupSource}.json`;
+      if (document.body && typeof document.body.appendChild === 'function') {
+        document.body.appendChild(link);
+      }
+      link.click();
+      if (typeof link.remove === 'function') {
+        link.remove();
+      }
+      if (typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(objectUrl);
+      }
+      showToast('기존 데이터를 JSON 파일로 백업했습니다. 원본 데이터는 변경되지 않았습니다.');
+    } catch {
+      showToast('기존 데이터 백업 파일 생성에 실패했습니다. 원본 데이터는 그대로 유지됩니다.');
+    }
   }
 
   function inspectLegacyLocalStorage() {
@@ -188,6 +297,9 @@
         status: 'legacy_corrupted',
         code: 'corrupted_data',
         error,
+        backupSource: 'localStorage',
+        backupRaw: raw,
+        backupItems: null,
         message: MSG_LEGACY_CORRUPTED,
       };
     }
@@ -198,6 +310,9 @@
         status: 'legacy_corrupted',
         code: 'corrupted_data',
         reason: validation.code,
+        backupSource: 'localStorage',
+        backupRaw: raw,
+        backupItems: null,
         message: MSG_LEGACY_CORRUPTED,
       };
     }
@@ -206,6 +321,9 @@
       status: 'legacy_present',
       code: 'legacy_migration_required',
       items: validation.reservations,
+      backupSource: 'localStorage',
+      backupRaw: raw,
+      backupItems: validation.reservations,
       message: MSG_LEGACY_MIGRATION_BLOCKED,
     };
   }
@@ -238,6 +356,7 @@
     if (dbPromise) return dbPromise;
 
     dbPromise = new Promise((resolve, reject) => {
+      let settled = false;
       let req;
       try {
         req = idb.open(IDB_DB_NAME, IDB_DB_VERSION);
@@ -256,8 +375,19 @@
 
       req.onsuccess = (event) => {
         const db = event.target.result;
+        if (settled) {
+          try {
+            db.close();
+          } catch {
+            // Ignore close errors on late handle after onblocked/onerror
+          }
+          return;
+        }
+        settled = true;
         db.onversionchange = () => {
           dbPromise = null;
+          appliedVersion = -1;
+          appliedEpoch = null;
           try {
             db.close();
           } catch {
@@ -266,17 +396,23 @@
         };
         db.onclose = () => {
           dbPromise = null;
+          appliedVersion = -1;
+          appliedEpoch = null;
         };
         resolve(db);
       };
 
       req.onerror = (event) => {
+        if (settled) return;
+        settled = true;
         dbPromise = null;
         const err = (event && event.target && event.target.error) || new Error('IndexedDB open failed');
         reject(Object.assign(err, { code: 'storage_unavailable' }));
       };
 
       req.onblocked = () => {
+        if (settled) return;
+        settled = true;
         dbPromise = null;
         reject(Object.assign(new Error('IndexedDB open blocked'), { code: 'storage_unavailable' }));
       };
@@ -291,6 +427,7 @@
         ok: true,
         initialized: false,
         version: 0,
+        epoch: null,
         reservations: cloneInitialData(),
       };
     }
@@ -299,6 +436,9 @@
       return {
         ok: false,
         code: 'corrupted_data',
+        backupSource: 'indexedDB',
+        backupRaw: record,
+        backupItems: null,
         message: MSG_IDB_CORRUPTED,
       };
     }
@@ -308,6 +448,9 @@
       return {
         ok: false,
         code: 'corrupted_data',
+        backupSource: 'indexedDB',
+        backupRaw: record,
+        backupItems: null,
         message: MSG_IDB_CORRUPTED,
       };
     }
@@ -316,11 +459,13 @@
       typeof record.version === 'number' && Number.isFinite(record.version) && record.version >= 0
         ? record.version
         : 1;
+    const epoch = typeof record.epoch === 'string' && record.epoch ? record.epoch : null;
 
     return {
       ok: true,
       initialized: true,
       version,
+      epoch,
       reservations: validation.reservations,
     };
   }
@@ -332,8 +477,12 @@
         ok: false,
         code: legacy.code,
         message: legacy.message,
+        backupSource: legacy.backupSource,
+        backupRaw: legacy.backupRaw,
+        backupItems: legacy.backupItems,
         reservations: legacy.items,
         version: -1,
+        epoch: null,
       };
     }
     if (legacy.status === 'legacy_corrupted' || legacy.status === 'access_error') {
@@ -341,8 +490,12 @@
         ok: false,
         code: legacy.code,
         message: legacy.message,
+        backupSource: legacy.backupSource || null,
+        backupRaw: legacy.backupRaw !== undefined ? legacy.backupRaw : null,
+        backupItems: null,
         reservations: [],
         version: -1,
+        epoch: null,
       };
     }
 
@@ -356,6 +509,7 @@
         message: MSG_STORAGE_UNAVAILABLE,
         reservations: [],
         version: -1,
+        epoch: null,
         error,
       };
     }
@@ -379,6 +533,7 @@
           message: MSG_STORAGE_UNAVAILABLE,
           reservations: [],
           version: -1,
+          epoch: null,
           error,
         });
         return;
@@ -394,14 +549,19 @@
             ok: false,
             code: parsed.code,
             message: parsed.message,
+            backupSource: parsed.backupSource || null,
+            backupRaw: parsed.backupRaw !== undefined ? parsed.backupRaw : null,
+            backupItems: null,
             reservations: [],
             version: -1,
+            epoch: null,
           });
           return;
         }
         finish({
           ok: true,
           version: parsed.version,
+          epoch: parsed.epoch,
           initialized: parsed.initialized,
           reservations: parsed.reservations,
         });
@@ -414,6 +574,7 @@
           message: MSG_STORAGE_UNAVAILABLE,
           reservations: [],
           version: -1,
+          epoch: null,
           error: event && event.target && event.target.error,
         });
       };
@@ -425,6 +586,7 @@
           message: MSG_STORAGE_UNAVAILABLE,
           reservations: [],
           version: -1,
+          epoch: null,
           error: event && event.target && event.target.error,
         });
       };
@@ -436,6 +598,7 @@
           message: MSG_STORAGE_UNAVAILABLE,
           reservations: [],
           version: -1,
+          epoch: null,
           error: event && event.target && event.target.error,
         });
       };
@@ -448,235 +611,268 @@
    * cross-process serialization on the object store for the same browser profile/origin.
    */
   async function runAtomicMutation(mutator, writeFailMessage) {
-    const legacy = inspectLegacyLocalStorage();
-    if (legacy.status === 'legacy_present') {
-      storageBlock = { code: legacy.code, message: legacy.message };
-      reservations = legacy.items;
-      renderSchedule();
-      updateFormNotice(legacy.message);
-      showToast(legacy.message);
-      return { ok: false, code: legacy.code, message: legacy.message, reservations };
-    }
-    if (legacy.status === 'legacy_corrupted' || legacy.status === 'access_error') {
-      storageBlock = { code: legacy.code, message: legacy.message };
-      reservations = [];
-      renderSchedule();
-      updateFormNotice(legacy.message);
-      showToast(legacy.message);
-      return { ok: false, code: legacy.code, message: legacy.message, reservations };
-    }
-
-    let db;
+    inFlightMutations += 1;
     try {
-      db = await openDatabase();
-    } catch (error) {
-      storageBlock = { code: 'storage_unavailable', message: MSG_STORAGE_UNAVAILABLE };
-      renderSchedule();
-      updateFormNotice(MSG_STORAGE_UNAVAILABLE);
-      showToast(MSG_STORAGE_UNAVAILABLE);
-      return {
-        ok: false,
-        code: 'storage_unavailable',
-        message: MSG_STORAGE_UNAVAILABLE,
-        reservations,
-        error,
-      };
-    }
+      const legacy = inspectLegacyLocalStorage();
+      if (legacy.status === 'legacy_present') {
+        lastCommitSeq += 1;
+        storageBlock = buildStorageBlock(legacy);
+        reservations = legacy.items;
+        clearConflictSuppression();
+        renderSchedule();
+        updateFormNotice(legacy.message);
+        showToast(legacy.message);
+        return { ok: false, code: legacy.code, message: legacy.message, reservations };
+      }
+      if (legacy.status === 'legacy_corrupted' || legacy.status === 'access_error') {
+        lastCommitSeq += 1;
+        storageBlock = buildStorageBlock(legacy);
+        reservations = [];
+        clearConflictSuppression();
+        renderSchedule();
+        updateFormNotice(legacy.message);
+        showToast(legacy.message);
+        return { ok: false, code: legacy.code, message: legacy.message, reservations };
+      }
 
-    const txResult = await new Promise((resolve) => {
-      let settled = false;
-      let outcome = null;
-
-      const finish = (res) => {
-        if (settled) return;
-        settled = true;
-        resolve(res);
-      };
-
-      let tx;
+      let db;
       try {
-        tx = db.transaction([IDB_STORE_NAME], 'readwrite');
+        db = await openDatabase();
       } catch (error) {
-        dbPromise = null;
-        finish({
+        lastCommitSeq += 1;
+        storageBlock = buildStorageBlock({ code: 'storage_unavailable', message: MSG_STORAGE_UNAVAILABLE });
+        renderSchedule();
+        updateFormNotice(MSG_STORAGE_UNAVAILABLE);
+        showToast(MSG_STORAGE_UNAVAILABLE);
+        return {
           ok: false,
           code: 'storage_unavailable',
           message: MSG_STORAGE_UNAVAILABLE,
+          reservations,
           error,
-        });
-        return;
+        };
       }
 
-      const store = tx.objectStore(IDB_STORE_NAME);
-      const getReq = store.get(IDB_RECORD_KEY);
+      const txResult = await new Promise((resolve) => {
+        let settled = false;
+        let outcome = null;
 
-      getReq.onsuccess = (event) => {
-        const parsed = parseIndexedDBRecord(event.target.result);
-        if (!parsed.ok) {
-          outcome = {
-            ok: false,
-            code: parsed.code,
-            message: parsed.message,
-            isStorageBlock: true,
-            written: false,
-          };
-          return;
-        }
-
-        let mutation;
-        try {
-          mutation = mutator(parsed.reservations);
-        } catch (err) {
-          outcome = {
-            ok: false,
-            code: 'storage_error',
-            message: writeFailMessage,
-            error: err,
-            written: false,
-          };
-          try {
-            tx.abort();
-          } catch {
-            // Ignore abort errors
-          }
-          return;
-        }
-
-        if (!mutation || !mutation.ok) {
-          outcome = {
-            ...(mutation || { ok: false, code: 'rejected', message: writeFailMessage }),
-            reservations: parsed.reservations,
-            version: parsed.version,
-            written: false,
-          };
-          return;
-        }
-
-        const nextVersion = parsed.version + 1;
-        const nextRecord = {
-          version: nextVersion,
-          items: mutation.reservations,
-          updatedAt: Date.now(),
+        const finish = (res) => {
+          if (settled) return;
+          settled = true;
+          resolve(res);
         };
 
+        let tx;
         try {
-          store.put(nextRecord, IDB_RECORD_KEY);
-          outcome = {
-            ...mutation,
-            version: nextVersion,
-            written: true,
-          };
-        } catch (err) {
-          outcome = {
+          tx = db.transaction([IDB_STORE_NAME], 'readwrite');
+        } catch (error) {
+          dbPromise = null;
+          finish({
             ok: false,
-            code: 'storage_error',
-            message: writeFailMessage,
-            error: err,
-            written: false,
-          };
-          try {
-            tx.abort();
-          } catch {
-            // Ignore abort errors
-          }
+            code: 'storage_unavailable',
+            message: MSG_STORAGE_UNAVAILABLE,
+            error,
+          });
+          return;
         }
-      };
 
-      getReq.onerror = (event) => {
-        finish({
-          ok: false,
-          code: 'storage_error',
-          message: writeFailMessage,
-          error: event && event.target && event.target.error,
-          written: false,
-        });
-      };
+        const store = tx.objectStore(IDB_STORE_NAME);
+        const getReq = store.get(IDB_RECORD_KEY);
 
-      tx.oncomplete = () => {
-        if (outcome) {
-          finish(outcome);
-        } else {
+        getReq.onsuccess = (event) => {
+          const parsed = parseIndexedDBRecord(event.target.result);
+          if (!parsed.ok) {
+            outcome = {
+              ok: false,
+              code: parsed.code,
+              message: parsed.message,
+              backupSource: parsed.backupSource || null,
+              backupRaw: parsed.backupRaw !== undefined ? parsed.backupRaw : null,
+              backupItems: null,
+              isStorageBlock: true,
+              written: false,
+            };
+            return;
+          }
+
+          let mutation;
+          try {
+            mutation = mutator(parsed.reservations);
+          } catch (err) {
+            outcome = {
+              ok: false,
+              code: 'storage_error',
+              message: writeFailMessage,
+              error: err,
+              written: false,
+            };
+            try {
+              tx.abort();
+            } catch {
+              // Ignore abort errors
+            }
+            return;
+          }
+
+          if (!mutation || !mutation.ok) {
+            outcome = {
+              ...(mutation || { ok: false, code: 'rejected', message: writeFailMessage }),
+              reservations: parsed.reservations,
+              version: parsed.version,
+              epoch: parsed.epoch,
+              written: false,
+            };
+            return;
+          }
+
+          const nextEpoch = parsed.epoch || generateReservationId();
+          const nextVersion = parsed.version + 1;
+          const nextRecord = {
+            epoch: nextEpoch,
+            version: nextVersion,
+            items: mutation.reservations,
+            updatedAt: Date.now(),
+          };
+
+          try {
+            const putReq = store.put(nextRecord, IDB_RECORD_KEY);
+            putReq.onerror = (putEvent) => {
+              finish({
+                ok: false,
+                code: 'storage_error',
+                message: writeFailMessage,
+                error: (putEvent && putEvent.target && putEvent.target.error) || tx.error,
+                written: false,
+              });
+            };
+            outcome = {
+              ...mutation,
+              version: nextVersion,
+              epoch: nextEpoch,
+              written: true,
+            };
+          } catch (err) {
+            outcome = {
+              ok: false,
+              code: 'storage_error',
+              message: writeFailMessage,
+              error: err,
+              written: false,
+            };
+            try {
+              tx.abort();
+            } catch {
+              // Ignore abort errors
+            }
+          }
+        };
+
+        getReq.onerror = (event) => {
           finish({
             ok: false,
             code: 'storage_error',
             message: writeFailMessage,
+            error: event && event.target && event.target.error,
             written: false,
           });
-        }
-      };
+        };
 
-      tx.onerror = (event) => {
-        finish({
-          ok: false,
-          code: 'storage_error',
-          message: writeFailMessage,
-          error: (event && event.target && event.target.error) || tx.error,
-          written: false,
-        });
-      };
+        tx.oncomplete = () => {
+          if (outcome) {
+            finish(outcome);
+          } else {
+            finish({
+              ok: false,
+              code: 'storage_error',
+              message: writeFailMessage,
+              written: false,
+            });
+          }
+        };
 
-      tx.onabort = (event) => {
-        finish({
-          ok: false,
-          code: 'storage_error',
-          message: writeFailMessage,
-          error: (event && event.target && event.target.error) || tx.error,
-          written: false,
-        });
-      };
-    });
+        tx.onerror = (event) => {
+          finish({
+            ok: false,
+            code: 'storage_error',
+            message: writeFailMessage,
+            error: (event && event.target && event.target.error) || tx.error,
+            written: false,
+          });
+        };
 
-    if (txResult.isStorageBlock) {
-      storageBlock = { code: txResult.code, message: txResult.message };
-      reservations = [];
-      renderSchedule();
-      updateFormNotice(txResult.message);
-      showToast(txResult.message);
-      return txResult;
-    }
+        tx.onabort = (event) => {
+          finish({
+            ok: false,
+            code: 'storage_error',
+            message: writeFailMessage,
+            error: (event && event.target && event.target.error) || tx.error,
+            written: false,
+          });
+        };
+      });
 
-    if (!txResult.ok) {
-      if (txResult.code === 'storage_error' || txResult.code === 'storage_unavailable') {
-        // Reload actual persisted state if readable, without pretending the write succeeded
-        const latest = await readAuthoritativeState();
-        if (latest.ok) {
-          storageBlock = null;
-          reservations = latest.reservations;
-          appliedVersion = Math.max(appliedVersion, latest.version);
-        } else {
-          storageBlock = { code: latest.code, message: latest.message };
-          reservations = latest.reservations;
-        }
+      if (txResult.isStorageBlock) {
+        lastCommitSeq += 1;
+        storageBlock = buildStorageBlock(txResult);
+        reservations = [];
+        clearConflictSuppression();
         renderSchedule();
-        const errMsg = txResult.message || writeFailMessage;
-        updateFormNotice(errMsg);
-        showToast(errMsg);
-        return { ...txResult, reservations };
+        updateFormNotice(txResult.message);
+        showToast(txResult.message);
+        return txResult;
       }
 
-      // Domain rejection (overlap, invalid input, not_found) — sync UI with latest persisted snapshot
+      if (!txResult.ok) {
+        if (txResult.code === 'storage_error' || txResult.code === 'storage_unavailable') {
+          // Reload actual persisted state if readable, without pretending the write succeeded
+          const recoveryStartCommitSeq = lastCommitSeq;
+          const latest = await readAuthoritativeState();
+          if (lastCommitSeq === recoveryStartCommitSeq) {
+            if (latest.ok) {
+              storageBlock = null;
+              reservations = latest.reservations;
+              applyVersionState(latest.epoch, latest.version);
+            } else {
+              storageBlock = buildStorageBlock(latest);
+              reservations = latest.reservations;
+            }
+          }
+          renderSchedule();
+          const errMsg = txResult.message || writeFailMessage;
+          updateFormNotice(errMsg);
+          showToast(errMsg);
+          return { ...txResult, reservations };
+        }
+
+        // Domain rejection (overlap, invalid input, not_found) — sync UI with latest persisted snapshot
+        lastCommitSeq += 1;
+        storageBlock = null;
+        if (Array.isArray(txResult.reservations)) {
+          reservations = txResult.reservations;
+        }
+        applyVersionState(txResult.epoch, txResult.version);
+        return txResult;
+      }
+
+      // Transaction committed cleanly
+      lastCommitSeq += 1;
       storageBlock = null;
-      if (Array.isArray(txResult.reservations)) {
-        reservations = txResult.reservations;
+      reservations = txResult.reservations;
+      applyVersionState(txResult.epoch, txResult.version);
+
+      if (txResult.written) {
+        notifyOtherTabs(txResult.version, txResult.epoch);
       }
-      if (typeof txResult.version === 'number') {
-        appliedVersion = Math.max(appliedVersion, txResult.version);
-      }
+
       return txResult;
+    } finally {
+      inFlightMutations = Math.max(0, inFlightMutations - 1);
+      if (inFlightMutations === 0 && pendingRemoteRefresh) {
+        pendingRemoteRefresh = false;
+        void refreshFromStorage({ allowDowngrade: false });
+      }
     }
-
-    // Transaction committed cleanly
-    storageBlock = null;
-    reservations = txResult.reservations;
-    if (typeof txResult.version === 'number') {
-      appliedVersion = Math.max(appliedVersion, txResult.version);
-    }
-
-    if (txResult.written) {
-      notifyOtherTabs(txResult.version);
-    }
-
-    return txResult;
   }
 
   function setupSyncChannel() {
@@ -687,6 +883,10 @@
         const data = event && event.data;
         if (!data || data.senderId === TAB_ID) return;
         if (data.type === 'reservations_changed') {
+          if (inFlightMutations > 0) {
+            pendingRemoteRefresh = true;
+            return;
+          }
           void refreshFromStorage({ allowDowngrade: false });
         }
       };
@@ -695,12 +895,13 @@
     }
   }
 
-  function notifyOtherTabs(version) {
+  function notifyOtherTabs(version, epoch) {
     if (!syncChannel) return;
     try {
       syncChannel.postMessage({
         type: 'reservations_changed',
         version,
+        epoch: epoch || null,
         senderId: TAB_ID,
       });
     } catch {
@@ -709,27 +910,62 @@
   }
 
   async function refreshFromStorage({ allowDowngrade = false } = {}) {
+    const refreshSeq = ++latestRefreshSeq;
+    const readStartCommitSeq = lastCommitSeq;
     try {
       const state = await readAuthoritativeState();
+      if (refreshSeq < appliedRefreshSeq) {
+        return state;
+      }
+
       if (!state.ok) {
-        storageBlock = { code: state.code, message: state.message };
+        if (lastCommitSeq !== readStartCommitSeq && state.code !== 'legacy_migration_required') {
+          return state;
+        }
+        appliedRefreshSeq = refreshSeq;
+        storageBlock = buildStorageBlock(state);
         reservations = state.reservations;
+        clearConflictSuppression();
         renderSchedule();
         return state;
       }
 
-      if (!allowDowngrade && state.version < appliedVersion) {
+      const incomingEpoch = typeof state.epoch === 'string' && state.epoch ? state.epoch : null;
+      const sameEpoch = incomingEpoch === appliedEpoch;
+
+      if (lastCommitSeq !== readStartCommitSeq) {
+        // A local mutation committed after this read started; only accept strictly newer same-epoch snapshots
+        if (!(sameEpoch && state.version > appliedVersion)) {
+          return state;
+        }
+      } else if (!allowDowngrade && sameEpoch && state.version < appliedVersion) {
         return state;
       }
 
+      const stateChanged =
+        Boolean(storageBlock) ||
+        incomingEpoch !== appliedEpoch ||
+        state.version !== appliedVersion ||
+        reservations.length !== state.reservations.length;
+
+      appliedRefreshSeq = refreshSeq;
       storageBlock = null;
       reservations = state.reservations;
+      appliedEpoch = incomingEpoch;
       appliedVersion = state.version;
+      if (stateChanged) {
+        clearConflictSuppression();
+      }
       renderSchedule();
       return state;
     } catch {
-      storageBlock = { code: 'storage_unavailable', message: MSG_STORAGE_UNAVAILABLE };
+      if (refreshSeq < appliedRefreshSeq || lastCommitSeq !== readStartCommitSeq) {
+        return { ok: false, code: 'storage_unavailable', message: MSG_STORAGE_UNAVAILABLE };
+      }
+      appliedRefreshSeq = refreshSeq;
+      storageBlock = buildStorageBlock({ code: 'storage_unavailable', message: MSG_STORAGE_UNAVAILABLE });
       reservations = [];
+      clearConflictSuppression();
       renderSchedule();
       return { ok: false, code: 'storage_unavailable', message: MSG_STORAGE_UNAVAILABLE };
     }
@@ -796,7 +1032,7 @@
   }
 
   function setDefaultFormValues() {
-    suppressConflictSlotKey = null;
+    clearConflictSuppression();
     setSelectedRoom('A');
     titleSelect.value = '기획 회의';
     titleCustomInput.hidden = true;
@@ -810,7 +1046,7 @@
   }
 
   function setSelectedRoom(roomId) {
-    suppressConflictSlotKey = null;
+    clearConflictSuppression();
     selectedRoom = roomId;
     roomButtons.forEach((btn) => {
       const isSelected = btn.dataset.roomSelect === roomId;
@@ -821,7 +1057,7 @@
   }
 
   function handleSlotClick(roomId, slotStartMin) {
-    suppressConflictSlotKey = null;
+    clearConflictSuppression();
     setSelectedRoom(roomId);
     const defaultEndMin = Math.min(DAY_END_MIN, slotStartMin + 60);
     startTimeSelect.value = minutesToTime(slotStartMin);
@@ -867,17 +1103,22 @@
       return;
     }
 
-    if (suppressConflictSlotKey && suppressConflictSlotKey === getCurrentSlotKey()) {
-      formNoticeEl.hidden = true;
-      return;
-    }
-
     const overlaps = findOverlappingReservations(
       reservations,
       selectedRoom,
       startTimeSelect.value,
       endTimeSelect.value
     );
+
+    if (
+      suppressConflictSlotKey &&
+      suppressConflictSlotKey === getCurrentSlotKey() &&
+      overlaps.length === 1 &&
+      overlaps[0].id === suppressConflictReservationId
+    ) {
+      formNoticeEl.hidden = true;
+      return;
+    }
 
     if (overlaps.length > 0) {
       formNoticeEl.textContent = formatOverlapMessage(selectedRoom, overlaps);
@@ -925,6 +1166,7 @@
     });
 
     syncActiveModal();
+    syncMutationControlsState();
     updateFormNotice();
   }
 
@@ -1005,9 +1247,9 @@
     if (isSubmitting) return { ok: false, code: 'in_flight' };
     isSubmitting = true;
     if (submitBtn) {
-      submitBtn.disabled = true;
       submitBtn.setAttribute('aria-busy', 'true');
     }
+    syncMutationControlsState();
 
     try {
       const result = await runAtomicMutation(
@@ -1021,7 +1263,7 @@
       );
 
       if (!result.ok) {
-        suppressConflictSlotKey = null;
+        clearConflictSuppression();
         if (
           result.code !== 'storage_error' &&
           result.code !== 'storage_unavailable' &&
@@ -1036,29 +1278,28 @@
       }
 
       suppressConflictSlotKey = `${roomId}|${startTime}|${endTime}`;
+      suppressConflictReservationId = result.reservation ? result.reservation.id : null;
       renderSchedule();
       showToast(`회의실 ${roomId} 예약이 등록되었습니다 (${startTime}–${endTime})`);
       return result;
     } catch {
-      suppressConflictSlotKey = null;
+      clearConflictSuppression();
       updateFormNotice(MSG_STORAGE_WRITE_FAILED);
       showToast(MSG_STORAGE_WRITE_FAILED);
       return { ok: false, code: 'storage_error', message: MSG_STORAGE_WRITE_FAILED };
     } finally {
       isSubmitting = false;
       if (submitBtn) {
-        submitBtn.disabled = false;
         submitBtn.removeAttribute('aria-busy');
       }
+      syncMutationControlsState();
     }
   }
 
   async function deleteReservation(id) {
     if (!id || deletingIds.has(id)) return { ok: false, code: 'in_flight' };
     deletingIds.add(id);
-    if (modalDeleteBtn && activeModalId === id) {
-      modalDeleteBtn.disabled = true;
-    }
+    syncMutationControlsState();
 
     try {
       const result = await runAtomicMutation(
@@ -1074,7 +1315,7 @@
         return result;
       }
 
-      suppressConflictSlotKey = null;
+      clearConflictSuppression();
       if (activeModalId === id) closeDetailModal();
       renderSchedule();
       showToast(`'${result.removed.title}' 예약이 삭제되었습니다.`);
@@ -1085,18 +1326,14 @@
       return { ok: false, code: 'storage_error', message: MSG_DELETE_FAILED };
     } finally {
       deletingIds.delete(id);
-      if (modalDeleteBtn) {
-        modalDeleteBtn.disabled = false;
-      }
+      syncMutationControlsState();
     }
   }
 
   async function resetReservations() {
     if (isResetting) return { ok: false, code: 'in_flight' };
     isResetting = true;
-    if (resetBtn) {
-      resetBtn.disabled = true;
-    }
+    syncMutationControlsState();
 
     try {
       const result = await runAtomicMutation(
@@ -1108,7 +1345,7 @@
         return result;
       }
 
-      suppressConflictSlotKey = null;
+      clearConflictSuppression();
       if (activeModalId && !reservations.some((item) => item.id === activeModalId)) {
         closeDetailModal();
       }
@@ -1122,9 +1359,7 @@
       return { ok: false, code: 'storage_error', message: MSG_RESET_FAILED };
     } finally {
       isResetting = false;
-      if (resetBtn) {
-        resetBtn.disabled = false;
-      }
+      syncMutationControlsState();
     }
   }
 
@@ -1161,6 +1396,7 @@
     activeModalId = id;
     renderDetailModalContent(item);
     modalBackdrop.hidden = false;
+    syncMutationControlsState();
   }
 
   function syncActiveModal() {
@@ -1176,6 +1412,7 @@
   function closeDetailModal() {
     activeModalId = null;
     modalBackdrop.hidden = true;
+    syncMutationControlsState();
   }
 
   // Event bindings
@@ -1186,19 +1423,33 @@
   });
 
   titleSelect.addEventListener('change', () => {
+    clearConflictSuppression();
     const isCustom = titleSelect.value === '__custom__';
     titleCustomInput.hidden = !isCustom;
     if (isCustom) titleCustomInput.focus();
+    updateFormNotice();
+  });
+
+  titleCustomInput.addEventListener('input', () => {
+    clearConflictSuppression();
+    updateFormNotice();
   });
 
   bookerSelect.addEventListener('change', () => {
+    clearConflictSuppression();
     const isCustom = bookerSelect.value === '__custom__';
     bookerCustomInput.hidden = !isCustom;
     if (isCustom) bookerCustomInput.focus();
+    updateFormNotice();
+  });
+
+  bookerCustomInput.addEventListener('input', () => {
+    clearConflictSuppression();
+    updateFormNotice();
   });
 
   startTimeSelect.addEventListener('change', () => {
-    suppressConflictSlotKey = null;
+    clearConflictSuppression();
     const startMin = timeToMinutes(startTimeSelect.value);
     const endMin = timeToMinutes(endTimeSelect.value);
     if (Number.isFinite(startMin) && (!Number.isFinite(endMin) || endMin <= startMin)) {
@@ -1209,13 +1460,25 @@
   });
 
   endTimeSelect.addEventListener('change', () => {
-    suppressConflictSlotKey = null;
+    clearConflictSuppression();
     updateFormNotice();
   });
+
+  if (backupDataBtn) {
+    backupDataBtn.addEventListener('click', () => {
+      exportBlockedDataBackup();
+    });
+  }
 
   bookingForm.addEventListener('submit', (e) => {
     e.preventDefault();
     if (isSubmitting) return;
+
+    if (storageBlock) {
+      updateFormNotice(storageBlock.message);
+      showToast(storageBlock.message);
+      return;
+    }
 
     const title = getResolvedTitle();
     const booker = getResolvedBooker();

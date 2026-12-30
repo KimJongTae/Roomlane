@@ -187,3 +187,22 @@ test('tryAddReservation rejects 15-min contained overlap at domain layer', () =>
   assert.equal(res.ok, false);
   assert.equal(res.code, 'overlap');
 });
+
+test('validateStoredReservations rejects out-of-hours records (before 09:00 or after 17:00) to avoid 0px ghost cards', () => {
+  const beforeHours = validateStoredReservations([
+    { id: 'early', roomId: 'A', title: '이른 회의', startTime: '07:00', endTime: '08:00', booker: '김', createdAt: 1 },
+  ]);
+  assert.equal(beforeHours.ok, false);
+  assert.equal(beforeHours.code, 'out_of_hours');
+
+  const afterHours = validateStoredReservations([
+    { id: 'late', roomId: 'B', title: '야간 회의', startTime: '17:30', endTime: '18:30', booker: '이', createdAt: 2 },
+  ]);
+  assert.equal(afterHours.ok, false);
+  assert.equal(afterHours.code, 'out_of_hours');
+
+  const exactBounds = validateStoredReservations([
+    { id: 'full', roomId: 'C', title: '종일 회의', startTime: '09:00', endTime: '17:00', booker: '박', createdAt: 3 },
+  ]);
+  assert.equal(exactBounds.ok, true);
+});

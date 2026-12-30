@@ -925,3 +925,425 @@ test('domain validation rejects invalid room, empty fields, reversed times, and 
   assert.equal(notFound.ok, false);
   assert.equal(notFound.code, 'not_found');
 });
+
+test('M-N1: DB deletion and recreation does not freeze open tabs (BroadcastChannel & visibilitychange sync)', async () => {
+  const origin = createBrowserOrigin({ deliverBroadcastEvents: true });
+  try {
+    const tab1 = origin.openTab();
+    const tab2 = origin.openTab();
+    await origin.waitForLocks();
+
+    // Advance DB version to 3 in Tab 1
+    await tab1.submitBooking({ roomId: 'A', title: 'B1', startTime: '11:00', endTime: '12:00', booker: '김' });
+    await tab1.submitBooking({ roomId: 'A', title: 'B2', startTime: '12:00', endTime: '13:00', booker: '김' });
+    await tab1.submitBooking({ roomId: 'A', title: 'B3', startTime: '13:00', endTime: '14:00', booker: '김' });
+    assert.equal(origin.getIdbRecord().version, 3);
+    assert.equal(tab1.getRenderedIds('A').length, 4);
+
+    // Delete and recreate DB (simulating browser storage clear / eviction / deleteDatabase)
+    await origin.deleteIdbDatabase();
+
+    // Tab 2 writes to recreated DB -> new version starts at 1 (< Tab 1's previous 3)
+    await tab2.submitBooking({
+      roomId: 'A',
+      title: 'FreshAfterDelete',
+      startTime: '14:00',
+      endTime: '15:00',
+      booker: '이',
+    });
+
+    assert.equal(origin.getIdbRecord().version, 1);
+
+    // Tab 1 must unfreeze immediately via BroadcastChannel and reflect recreated DB state
+    const tab1Titles = Array.from(tab1.document.querySelector('[data-events-for="A"]').children).map(
+      (c) => c.querySelector('.event-title').textContent
+    );
+    assert.deepEqual(tab1Titles, ['제품 리뷰', 'FreshAfterDelete']);
+
+    // Also verify visibilitychange unfreezes when BroadcastChannel is disabled
+    const originNoBc = createBrowserOrigin({ deliverBroadcastEvents: false });
+    try {
+      const tA = originNoBc.openTab({ disableBroadcastChannel: true });
+      const tB = originNoBc.openTab({ disableBroadcastChannel: true });
+      await originNoBc.waitForLocks();
+
+      await tA.submitBooking({ roomId: 'A', title: 'V1', startTime: '11:00', endTime: '12:00', booker: '김' });
+      await tA.submitBooking({ roomId: 'A', title: 'V2', startTime: '12:00', endTime: '13:00', booker: '김' });
+      await originNoBc.deleteIdbDatabase();
+
+      await tB.submitBooking({ roomId: 'A', title: 'AfterWipeNoBC', startTime: '15:00', endTime: '16:00', booker: '박' });
+      await tA.setVisibility('visible');
+
+      const titlesA = Array.from(tA.document.querySelector('[data-events-for="A"]').children).map(
+        (c) => c.querySelector('.event-title').textContent
+      );
+      assert.deepEqual(titlesA, ['제품 리뷰', 'AfterWipeNoBC']);
+    } finally {
+      originNoBc.cleanup();
+    }
+  } finally {
+    origin.cleanup();
+  }
+});
+
+test('M-N1: boot hydration resolving after a fast local mutation must not overwrite the newer booking', async () => {
+  const origin = createBrowserOrigin({ idbReadDelayMs: 40 });
+  try {
+    const tab = origin.openTab();
+    // Immediately submit before slow boot read completes
+    tab.fillForm({
+      roomId: 'A',
+      title: '빠른부팅직후예약',
+      startTime: '13:00',
+      endTime: '14:00',
+      booker: '테스터',
+    });
+    tab.triggerSubmitOnly();
+    await origin.waitForLocks();
+
+    const stored = origin.getStoredReservations();
+    assert.equal(stored.some((r) => r.title === '빠른부팅직후예약'), true);
+    const renderedTitles = Array.from(tab.document.querySelector('[data-events-for="A"]').children).map(
+      (c) => c.querySelector('.event-title').textContent
+    );
+    assert.equal(
+      renderedTitles.includes('빠른부팅직후예약'),
+      true,
+      'Delayed boot refresh must not clobber a freshly committed local mutation'
+    );
+  } finally {
+    origin.cleanup();
+  }
+});
+
+test('L-N1: suppressConflictSlotKey clears on remote replacement and on title/booker input changes', async () => {
+  const origin = createBrowserOrigin({ deliverBroadcastEvents: true });
+  try {
+    const tab1 = origin.openTab();
+    const tab2 = origin.openTab();
+    await origin.waitForLocks();
+
+    // Tab 1 books A 11:00-12:00 -> notice suppressed for just-booked slot
+    await tab1.submitBooking({
+      roomId: 'A',
+      title: '원본회의',
+      startTime: '11:00',
+      endTime: '12:00',
+      booker: '김철수',
+    });
+    assert.equal(tab1.getNotice().hidden, true);
+
+    // 1) User changes title in Tab 1 -> conflict notice must reappear
+    const titleSel = tab1.document.getElementById('titleSelect');
+    titleSel.value = '제품 리뷰';
+    titleSel.dispatchEvent({ type: 'change' });
+    assert.equal(tab1.getNotice().hidden, false, 'Changing title must clear suppression and show overlap warning');
+
+    // Re-book another slot in Tab 1 to test remote replacement
+    await tab1.submitBooking({
+      roomId: 'A',
+      title: '교체될회의',
+      startTime: '13:00',
+      endTime: '14:00',
+      booker: '김철수',
+    });
+    assert.equal(tab1.getNotice().hidden, true);
+
+    const created = origin.getStoredReservations().find((r) => r.title === '교체될회의');
+    assert.ok(created);
+
+    // 2) Tab 2 deletes it and books a different meeting in the exact same slot
+    await tab2.deleteById(created.id);
+    await tab2.submitBooking({
+      roomId: 'A',
+      title: '임원 긴급회의',
+      startTime: '13:00',
+      endTime: '14:00',
+      booker: '박지민',
+    });
+
+    assert.equal(
+      tab1.getNotice().hidden,
+      false,
+      'Remote replacement in the same slot must clear suppression and display conflict notice'
+    );
+    assert.match(tab1.getNotice().text, /임원 긴급회의/);
+
+    // 3) Re-book another slot and test booker change clears suppression
+    await tab1.submitBooking({
+      roomId: 'B',
+      title: '예약자변경테스트',
+      startTime: '12:00',
+      endTime: '13:00',
+      booker: '이영희',
+    });
+    assert.equal(tab1.getNotice().hidden, true);
+    const bookerSel = tab1.document.getElementById('bookerSelect');
+    bookerSel.value = '박지민';
+    bookerSel.dispatchEvent({ type: 'change' });
+    assert.equal(tab1.getNotice().hidden, false, 'Changing booker must clear suppression and show overlap warning');
+  } finally {
+    origin.cleanup();
+  }
+});
+
+test('H-N1 non-destructive read-only UX: legacy localStorage (including []) disables write controls, shows read-only badge, and supports non-destructive JSON backup', async () => {
+  for (const payload of [
+    [],
+    [{ id: 'leg-1', roomId: 'A', title: '기존회의', startTime: '10:00', endTime: '11:00', booker: '김철수', createdAt: 1 }],
+  ]) {
+    const origin = createBrowserOrigin();
+    try {
+      origin.setRawStorage(payload, LEGACY_STORAGE_KEY);
+      const rawBefore = origin.getRawStorage(LEGACY_STORAGE_KEY);
+
+      const tab = origin.openTab();
+      await tab.waitForReady();
+
+      const readOnlyBadge = tab.document.getElementById('readOnlyBadge');
+      assert.ok(readOnlyBadge, 'readOnlyBadge must exist in DOM');
+      assert.equal(readOnlyBadge.hidden, false, 'readOnlyBadge must be visible when legacy storage blocks writes');
+
+      assert.equal(tab.document.getElementById('submitBtn').disabled, true, 'submitBtn must be disabled in read-only mode');
+      assert.equal(tab.document.getElementById('resetBtn').disabled, true, 'resetBtn must be disabled in read-only mode');
+      assert.equal(tab.document.getElementById('modalDeleteBtn').disabled, true, 'modalDeleteBtn must be disabled in read-only mode');
+
+      const cardDeleteBtns = tab.document.querySelectorAll('.event-delete-btn');
+      for (const btn of cardDeleteBtns) {
+        assert.equal(btn.disabled, true, 'card delete buttons must be disabled in read-only mode');
+      }
+
+      const actionsEl = tab.document.getElementById('storageBlockActions');
+      const backupBtn = tab.document.getElementById('backupDataBtn');
+      assert.ok(actionsEl && backupBtn, 'non-destructive backup button must exist');
+      assert.equal(actionsEl.hidden, false, 'backup actions must be visible for legacy data');
+
+      // Clicking backup exports JSON without altering localStorage or writing to IndexedDB
+      backupBtn.click();
+      const exports = tab.getExports();
+      assert.equal(exports.length, 1);
+      const parsedExport = JSON.parse(exports[0].content);
+      assert.equal(parsedExport.source, 'localStorage');
+      assert.equal(parsedExport.raw, rawBefore);
+      assert.deepEqual(parsedExport.reservations, payload);
+      assert.equal(origin.getRawStorage(LEGACY_STORAGE_KEY), rawBefore, 'Backup must never modify or delete localStorage');
+      assert.equal(origin.getIdbRecord(), undefined, 'Backup must never write to IndexedDB');
+    } finally {
+      origin.cleanup();
+    }
+  }
+});
+
+test('L-N2: submitting empty custom title/booker during storageBlock keeps storageBlock banner and HTML does not hardcode 5 bookings', async () => {
+  const origin = createBrowserOrigin();
+  try {
+    origin.setRawStorage('[]', LEGACY_STORAGE_KEY);
+    const tab = origin.openTab();
+    await tab.waitForReady();
+
+    const blockText = tab.getNotice().text;
+    assert.ok(blockText.length > 0);
+
+    // Select custom title with empty string and submit programmatically
+    const titleSel = tab.document.getElementById('titleSelect');
+    const titleInput = tab.document.getElementById('titleCustomInput');
+    titleSel.value = '__custom__';
+    titleSel.dispatchEvent({ type: 'change' });
+    titleInput.value = '   ';
+
+    await tab.submitBooking();
+
+    assert.equal(
+      tab.getNotice().text,
+      blockText,
+      'Empty custom input validation must not overwrite the active storageBlock banner'
+    );
+    assert.equal(tab.getNotice().hidden, false);
+  } finally {
+    origin.cleanup();
+  }
+
+  // Verify initial HTML #reservationCount does not hardcode "예약 5건" before hydration
+  const origin2 = createBrowserOrigin({ idbReadDelayMs: 50 });
+  try {
+    const tab2 = origin2.openTab();
+    const initialCountText = tab2.document.getElementById('reservationCount').textContent;
+    assert.notEqual(
+      initialCountText,
+      '예약 5건',
+      'index.html should not hardcode 예약 5건 before async IndexedDB load completes'
+    );
+    await tab2.waitForReady();
+    assert.equal(tab2.document.getElementById('reservationCount').textContent, '예약 5건');
+  } finally {
+    origin2.cleanup();
+  }
+});
+
+test('L-N3: openDatabase closes leaked handle if onsuccess fires after onblocked, and out-of-hours IDB records fail closed', async () => {
+  const origin = createBrowserOrigin();
+  try {
+    const tab = origin.openTab({ indexedDBMode: 'blocked-then-success' });
+    await tab.waitForReady();
+
+    const lateHandles = origin.getBlockedLateHandles();
+    assert.equal(lateHandles.length > 0, true);
+    assert.equal(
+      lateHandles.every((h) => h._closed === true),
+      true,
+      'Delayed onsuccess DB handle after onblocked must be closed to avoid connection leaks'
+    );
+  } finally {
+    origin.cleanup();
+  }
+
+  // Out-of-hours stored IDB record fails closed and preserves original record verbatim
+  const origin2 = createBrowserOrigin();
+  try {
+    const outOfHoursRecord = {
+      version: 1,
+      items: [
+        { id: 'ooh-1', roomId: 'A', title: '새벽회의', startTime: '07:00', endTime: '08:00', booker: '김', createdAt: 1 },
+      ],
+    };
+    origin2.setIdbRecord(outOfHoursRecord);
+    const before = JSON.stringify(origin2.getIdbRecord());
+
+    const tab2 = origin2.openTab();
+    await tab2.waitForReady();
+
+    assert.equal(tab2.getRenderedIds('A').length, 0, 'Must not render invisible 0px ghost cards');
+    assert.equal(tab2.getNotice().hidden, false);
+    assert.match(tab2.getNotice().className, /form-notice--error/);
+
+    await tab2.submitBooking({ roomId: 'A', title: '정상시도', startTime: '10:00', endTime: '11:00', booker: '이' });
+    assert.equal(JSON.stringify(origin2.getIdbRecord()), before, 'Out-of-hours record must be preserved untouched');
+  } finally {
+    origin2.cleanup();
+  }
+});
+
+test('harness enforces TransactionInactiveError when put() is called asynchronously outside active request turn', async () => {
+  const origin = createBrowserOrigin();
+  try {
+    const tab = origin.openTab();
+    await tab.waitForReady();
+
+    const idb = tab.window.indexedDB;
+    const db = await new Promise((resolve, reject) => {
+      const req = idb.open('roomlane_db_v1', 1);
+      req.onsuccess = (e) => resolve(e.target.result);
+      req.onerror = (e) => reject(e.target.error);
+    });
+
+    const tx = db.transaction(['reservations_state'], 'readwrite');
+    const store = tx.objectStore('reservations_state');
+    await Promise.resolve(); // Yield microtask so creation turn ends
+
+    assert.throws(
+      () => store.put({ version: 99, items: [] }, 'current'),
+      (err) => err && err.name === 'TransactionInactiveError',
+      'Fake IndexedDB must enforce TransactionInactiveError on inactive transactions'
+    );
+  } finally {
+    origin.cleanup();
+  }
+});
+
+test('storage event toggling legacy localStorage key transitions cleanly between fail-closed read-only and normal writable state', async () => {
+  const origin = createBrowserOrigin({ deliverStorageEvents: true });
+  try {
+    const tab = origin.openTab();
+    await tab.waitForReady();
+
+    assert.equal(tab.document.getElementById('submitBtn').disabled, false);
+
+    // External tab writes legacy key -> immediately transitions to fail-closed read-only
+    await origin.triggerExternalStorageChange(LEGACY_STORAGE_KEY, [
+      { id: 'ext-1', roomId: 'A', title: '외부레거시', startTime: '10:00', endTime: '11:00', booker: '김', createdAt: 1 },
+    ]);
+    assert.equal(tab.document.getElementById('submitBtn').disabled, true);
+    assert.equal(tab.document.getElementById('readOnlyBadge').hidden, false);
+    assert.equal(tab.getRenderedIds('A').includes('ext-1'), true);
+
+    // External tab removes legacy key -> recovers and re-enables controls
+    await origin.triggerExternalStorageChange(LEGACY_STORAGE_KEY, null);
+    assert.equal(tab.document.getElementById('submitBtn').disabled, false);
+    assert.equal(tab.document.getElementById('readOnlyBadge').hidden, true);
+    assert.equal(tab.getNotice().hidden, true);
+
+    await tab.submitBooking({ roomId: 'A', title: '복구후예약', startTime: '13:00', endTime: '14:00', booker: '이' });
+    assert.equal(origin.getStoredReservations().some((r) => r.title === '복구후예약'), true);
+  } finally {
+    origin.cleanup();
+  }
+});
+
+test('IndexedDB openError, readError, corrupted root types (null/primitive/array), concurrent same-ID delete, and concurrent reset+add', async () => {
+  // 1) setIndexedDBOpenError & setIndexedDBReadError fail closed
+  const originErr = createBrowserOrigin();
+  try {
+    originErr.setIndexedDBOpenError(new Error('OpenFailed'));
+    const tabOpenErr = originErr.openTab();
+    await tabOpenErr.waitForReady();
+    assert.equal(tabOpenErr.getNotice().hidden, false);
+    assert.equal(tabOpenErr.document.getElementById('submitBtn').disabled, true);
+
+    originErr.setIndexedDBOpenError(null);
+    originErr.setIndexedDBReadError(new Error('ReadFailed'));
+    const tabReadErr = originErr.openTab();
+    await tabReadErr.waitForReady();
+    assert.equal(tabReadErr.getNotice().hidden, false);
+    assert.equal(tabReadErr.document.getElementById('submitBtn').disabled, true);
+  } finally {
+    originErr.cleanup();
+  }
+
+  // 2) Corrupted IDB root types fail closed on add, delete, reset and preserve original value + allow backup
+  for (const corruptRoot of [null, 123, 'bad', []]) {
+    const originCorrupt = createBrowserOrigin();
+    try {
+      originCorrupt.setIdbRecord(corruptRoot);
+      const before = JSON.stringify(originCorrupt.getIdbRecord());
+      const tab = originCorrupt.openTab();
+      await tab.waitForReady();
+
+      assert.equal(tab.getNotice().hidden, false);
+      assert.equal(tab.document.getElementById('readOnlyBadge').hidden, false);
+      assert.equal(tab.document.getElementById('storageBlockActions').hidden, false);
+
+      // Backup preserves raw corrupted root
+      tab.document.getElementById('backupDataBtn').click();
+      const exported = JSON.parse(tab.getExports()[0].content);
+      assert.equal(exported.source, 'indexedDB');
+      assert.deepEqual(exported.raw, corruptRoot);
+
+      await tab.submitBooking({ roomId: 'A', title: '시도', startTime: '13:00', endTime: '14:00', booker: '김' });
+      assert.equal(JSON.stringify(originCorrupt.getIdbRecord()), before);
+    } finally {
+      originCorrupt.cleanup();
+    }
+  }
+
+  // 3) Concurrent same-ID delete across 2 tabs + concurrent reset and add
+  const originConc = createBrowserOrigin({ deliverBroadcastEvents: false, idbTxDelayMs: 6 });
+  try {
+    const t1 = originConc.openTab();
+    const t2 = originConc.openTab();
+    await originConc.waitForLocks();
+
+    await Promise.all([t1.deleteById('seed-1'), t2.deleteById('seed-1')]);
+    assert.equal(originConc.getStoredReservations().some((r) => r.id === 'seed-1'), false);
+    const deleteToasts = [t1.getToast().text, t2.getToast().text].filter((s) => s.includes('삭제되었습니다')).length;
+    assert.equal(deleteToasts, 1, 'Exactly one tab may display delete success toast for concurrent same-ID delete');
+
+    // Concurrent reset + add: both serialize atomically with valid consistent end state
+    t2.fillForm({ roomId: 'A', title: '리셋동시추가', startTime: '13:00', endTime: '14:00', booker: '박' });
+    await Promise.all([t1.reset(), t2.submitBooking()]);
+    const finalStored = originConc.getStoredReservations();
+    assert.equal(Array.isArray(finalStored), true);
+    assert.equal(finalStored.some((r) => r.id === 'seed-1'), true);
+  } finally {
+    originConc.cleanup();
+  }
+});

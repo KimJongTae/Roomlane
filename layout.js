@@ -264,6 +264,15 @@
         };
       }
 
+      if (startMin < DAY_START_MIN || endMin > DAY_END_MIN) {
+        return {
+          ok: false,
+          code: 'out_of_hours',
+          index: i,
+          message: `저장된 예약 항목(${i})의 시간이 운영 시간(${minutesToTime(DAY_START_MIN)}–${minutesToTime(DAY_END_MIN)})을 벗어났습니다.`,
+        };
+      }
+
       if (item.createdAt !== undefined && (typeof item.createdAt !== 'number' || !Number.isFinite(item.createdAt))) {
         return {
           ok: false,

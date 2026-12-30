@@ -138,6 +138,19 @@ select {
   letter-spacing: -0.01em;
 }
 
+.readonly-summary-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fef3f2;
+  border: 1px solid #fecdca;
+  color: #b42318;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
 .schedule-hours {
   font-size: 13px;
   font-weight: 500;
@@ -468,6 +481,17 @@ select {
   color: #b42318;
 }
 
+.event-delete-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  color: #848983;
+}
+
+.event-delete-btn:disabled:hover {
+  background: rgba(255, 255, 255, 0.88);
+  color: #848983;
+}
+
 .event-title {
   margin-top: 2px;
   font-size: 14px;
@@ -683,6 +707,31 @@ select {
   background: #fef3f2;
   border: 1px solid #fecdca;
   color: #b42318;
+}
+
+.storage-block-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.backup-btn {
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid #f2c6c2;
+  background: #ffffff;
+  color: #7a271a;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.backup-btn:hover {
+  background: #fef3f2;
+  border-color: #fda29b;
 }
 
 /* Primary Submit Button */
