@@ -10,6 +10,7 @@
   const DAY_START_MIN = 9 * 60;  // 09:00
   const DAY_END_MIN = 17 * 60;   // 17:00
   const SLOT_STEP_MIN = 30;
+  const ROOMS = ['A', 'B', 'C'];
 
   function timeToMinutes(timeStr) {
     if (typeof timeStr !== 'string') return NaN;
@@ -166,15 +167,134 @@
     return count;
   }
 
+  function formatOverlapMessage(roomId, overlaps) {
+    if (!Array.isArray(overlaps) || overlaps.length === 0) {
+      return `회의실 ${roomId}의 선택한 시간은 이미 예약되어 있습니다.`;
+    }
+    const first = overlaps[0];
+    const extra = overlaps.length > 1 ? ` 외 ${overlaps.length - 1}건` : '';
+    return `이미 예약된 시간과 겹칩니다 (회의실 ${roomId} · ${first.startTime}–${first.endTime} ${first.title}${extra}).`;
+  }
+
+  function validateReservationCandidate(candidate, validRooms = ROOMS) {
+    if (!candidate || typeof candidate !== 'object') {
+      return { ok: false, code: 'invalid_input', message: '예약 정보가 올바르지 않습니다.' };
+    }
+    const roomId = typeof candidate.roomId === 'string' ? candidate.roomId.trim() : '';
+    if (!validRooms.includes(roomId)) {
+      return { ok: false, code: 'invalid_room', message: '유효한 회의실을 선택해 주세요.' };
+    }
+    const title = typeof candidate.title === 'string' ? candidate.title.trim() : '';
+    if (!title) {
+      return { ok: false, code: 'missing_title', message: '회의명을 입력해 주세요.' };
+    }
+    const booker = typeof candidate.booker === 'string' ? candidate.booker.trim() : '';
+    if (!booker) {
+      return { ok: false, code: 'missing_booker', message: '예약자 이름을 입력해 주세요.' };
+    }
+    const startTime = typeof candidate.startTime === 'string' ? candidate.startTime.trim() : '';
+    const endTime = typeof candidate.endTime === 'string' ? candidate.endTime.trim() : '';
+    const startMin = timeToMinutes(startTime);
+    const endMin = timeToMinutes(endTime);
+    if (!Number.isFinite(startMin) || !Number.isFinite(endMin) || endMin <= startMin) {
+      return { ok: false, code: 'invalid_time_range', message: '종료 시각은 시작 시각보다 늦어야 합니다.' };
+    }
+    if (startMin < DAY_START_MIN || endMin > DAY_END_MIN) {
+      return {
+        ok: false,
+        code: 'out_of_hours',
+        message: `예약 가능 시간은 ${minutesToTime(DAY_START_MIN)}–${minutesToTime(DAY_END_MIN)}입니다.`,
+      };
+    }
+
+    return {
+      ok: true,
+      normalized: {
+        roomId,
+        title,
+        startTime: minutesToTime(startMin),
+        endTime: minutesToTime(endMin),
+        booker,
+      },
+    };
+  }
+
+  function tryAddReservation(reservations, candidate, options = {}) {
+    const current = Array.isArray(reservations) ? reservations : [];
+    const validation = validateReservationCandidate(candidate, options.validRooms || ROOMS);
+    if (!validation.ok) {
+      return {
+        ok: false,
+        code: validation.code,
+        message: validation.message,
+        overlaps: [],
+        reservations: current,
+      };
+    }
+
+    const { roomId, title, startTime, endTime, booker } = validation.normalized;
+    const overlaps = findOverlappingReservations(current, roomId, startTime, endTime);
+    if (overlaps.length > 0) {
+      return {
+        ok: false,
+        code: 'overlap',
+        message: formatOverlapMessage(roomId, overlaps),
+        overlaps,
+        reservations: current,
+      };
+    }
+
+    const createdAt = typeof options.createdAt === 'number' ? options.createdAt : Date.now();
+    const id =
+      typeof options.id === 'string' && options.id
+        ? options.id
+        : `res-${createdAt}-${Math.random().toString(36).slice(2, 7)}`;
+
+    const reservation = {
+      id,
+      roomId,
+      title,
+      startTime,
+      endTime,
+      booker,
+      createdAt,
+    };
+
+    return {
+      ok: true,
+      reservation,
+      overlaps: [],
+      reservations: [...current, reservation],
+    };
+  }
+
+  function removeReservationById(reservations, id) {
+    const current = Array.isArray(reservations) ? reservations : [];
+    const target = current.find((item) => item.id === id);
+    if (!target) {
+      return { ok: false, code: 'not_found', reservations: current };
+    }
+    return {
+      ok: true,
+      removed: target,
+      reservations: current.filter((item) => item.id !== id),
+    };
+  }
+
   return {
     DAY_START_MIN,
     DAY_END_MIN,
     SLOT_STEP_MIN,
+    ROOMS,
     timeToMinutes,
     minutesToTime,
     intervalsOverlap,
     findOverlappingReservations,
     computeRoomLanes,
     countOverlappingItems,
+    formatOverlapMessage,
+    validateReservationCandidate,
+    tryAddReservation,
+    removeReservationById,
   };
 });

@@ -2,9 +2,9 @@
   "name": "roomlane",
   "version": "1.0.0",
   "private": true,
-  "description": "중복 예약을 지원하는 일간 회의실 예약 프로그램",
+  "description": "중복 예약을 차단하는 일간 회의실 예약 프로그램",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test tests/layout.test.mjs"
+    "test": "node --test tests/layout.test.mjs tests/booking.test.mjs"
   }
 }

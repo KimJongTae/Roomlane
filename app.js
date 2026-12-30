@@ -5,15 +5,19 @@
     DAY_START_MIN,
     DAY_END_MIN,
     SLOT_STEP_MIN,
+    ROOMS,
     timeToMinutes,
     minutesToTime,
     findOverlappingReservations,
     computeRoomLanes,
     countOverlappingItems,
+    formatOverlapMessage,
+    tryAddReservation,
+    removeReservationById,
   } = window.RoomLaneLayout;
 
   const STORAGE_KEY = 'roomlane_reservations_v1';
-  const ROOMS = ['A', 'B', 'C'];
+  const STORAGE_LOCK_NAME = 'roomlane_reservations_lock_v1';
 
   const INITIAL_RESERVATIONS = [
     {
@@ -87,7 +91,6 @@
   const modalOverlapRow = document.getElementById('modalOverlapRow');
   const modalOverlapInfo = document.getElementById('modalOverlapInfo');
   const modalCloseBtn = document.getElementById('modalCloseBtn');
-  const modalDuplicateBtn = document.getElementById('modalDuplicateBtn');
   const modalDeleteBtn = document.getElementById('modalDeleteBtn');
 
   // Toast reference
@@ -98,9 +101,30 @@
   let selectedRoom = 'A';
   let activeModalId = null;
   let toastTimer = null;
+  let fallbackLockChain = Promise.resolve();
 
   function cloneInitialData() {
     return INITIAL_RESERVATIONS.map((item) => ({ ...item }));
+  }
+
+  function generateReservationId() {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `res-${crypto.randomUUID()}`;
+    }
+    return `res-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+  }
+
+  function withStorageLock(task) {
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : null;
+    if (locks && typeof locks.request === 'function') {
+      return locks.request(STORAGE_LOCK_NAME, { mode: 'exclusive' }, task);
+    }
+    const next = fallbackLockChain.then(task, task);
+    fallbackLockChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
   }
 
   function loadReservations() {
@@ -115,11 +139,12 @@
     }
   }
 
-  function saveReservations() {
+  function saveReservations(nextReservations) {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(reservations));
-    } catch {
-      // Ignore storage quota errors
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextReservations));
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error };
     }
   }
 
@@ -188,8 +213,8 @@
     titleSelect.value = '기획 회의';
     titleCustomInput.hidden = true;
     titleCustomInput.value = '';
-    startTimeSelect.value = '10:30';
-    endTimeSelect.value = '11:30';
+    startTimeSelect.value = '11:00';
+    endTimeSelect.value = '12:00';
     bookerSelect.value = '이영희';
     bookerCustomInput.hidden = true;
     bookerCustomInput.value = '';
@@ -253,8 +278,8 @@
     );
 
     if (overlaps.length > 0) {
-      formNoticeEl.textContent = `중복 예약 가능 · 기존 예약 ${overlaps.length}건과 나란히 배치`;
-      formNoticeEl.className = 'form-notice form-notice--overlap';
+      formNoticeEl.textContent = formatOverlapMessage(selectedRoom, overlaps);
+      formNoticeEl.className = 'form-notice form-notice--error';
       formNoticeEl.hidden = false;
     } else {
       formNoticeEl.hidden = true;
@@ -373,36 +398,82 @@
     }`;
   }
 
-  function addReservation(roomId, title, startTime, endTime, booker) {
-    const overlaps = findOverlappingReservations(reservations, roomId, startTime, endTime);
-    const newItem = {
-      id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      roomId,
-      title,
-      startTime,
-      endTime,
-      booker,
-      createdAt: Date.now(),
-    };
-    reservations.push(newItem);
-    saveReservations();
-    renderSchedule();
+  async function addReservation(roomId, title, startTime, endTime, booker) {
+    return withStorageLock(async () => {
+      const latest = loadReservations();
+      const result = tryAddReservation(
+        latest,
+        { roomId, title, startTime, endTime, booker },
+        { id: generateReservationId(), createdAt: Date.now(), validRooms: ROOMS }
+      );
 
-    if (overlaps.length > 0) {
-      showToast(`회의실 ${roomId} 중복 예약이 등록되었습니다 (${startTime}–${endTime})`);
-    } else {
+      if (!result.ok) {
+        reservations = latest;
+        renderSchedule();
+        updateFormNotice(result.message);
+        showToast(result.message);
+        return result;
+      }
+
+      const persisted = saveReservations(result.reservations);
+      if (!persisted.ok) {
+        reservations = latest;
+        renderSchedule();
+        const message = '예약을 저장하지 못했습니다. 브라우저 저장소 상태를 확인해 주세요.';
+        updateFormNotice(message);
+        showToast(message);
+        return { ok: false, code: 'storage_error', message, reservations: latest };
+      }
+
+      reservations = result.reservations;
+      renderSchedule();
       showToast(`회의실 ${roomId} 예약이 등록되었습니다 (${startTime}–${endTime})`);
-    }
+      return result;
+    });
   }
 
-  function deleteReservation(id) {
-    const target = reservations.find((item) => item.id === id);
-    if (!target) return;
-    reservations = reservations.filter((item) => item.id !== id);
-    saveReservations();
-    if (activeModalId === id) closeDetailModal();
-    renderSchedule();
-    showToast(`'${target.title}' 예약이 삭제되었습니다.`);
+  async function deleteReservation(id) {
+    return withStorageLock(async () => {
+      const latest = loadReservations();
+      const result = removeReservationById(latest, id);
+      if (!result.ok) {
+        reservations = latest;
+        if (activeModalId === id) closeDetailModal();
+        renderSchedule();
+        return result;
+      }
+
+      const persisted = saveReservations(result.reservations);
+      if (!persisted.ok) {
+        reservations = latest;
+        renderSchedule();
+        showToast('예약을 삭제하지 못했습니다. 브라우저 저장소 상태를 확인해 주세요.');
+        return { ok: false, code: 'storage_error', reservations: latest };
+      }
+
+      reservations = result.reservations;
+      if (activeModalId === id) closeDetailModal();
+      renderSchedule();
+      showToast(`'${result.removed.title}' 예약이 삭제되었습니다.`);
+      return result;
+    });
+  }
+
+  async function resetReservations() {
+    return withStorageLock(async () => {
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // Ignore storage errors on reset
+      }
+      reservations = cloneInitialData();
+      if (activeModalId && !reservations.some((item) => item.id === activeModalId)) {
+        closeDetailModal();
+      }
+      setDefaultFormValues();
+      renderSchedule();
+      showToast('초기 더미 데이터로 복원되었습니다.');
+    });
   }
 
   // Modal handlers
@@ -500,19 +571,11 @@
       return;
     }
 
-    addReservation(selectedRoom, title, startTime, endTime, booker);
+    void addReservation(selectedRoom, title, startTime, endTime, booker);
   });
 
   resetBtn.addEventListener('click', () => {
-    reservations = cloneInitialData();
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // Ignore storage errors
-    }
-    setDefaultFormValues();
-    renderSchedule();
-    showToast('초기 더미 데이터로 복원되었습니다.');
+    void resetReservations();
   });
 
   modalCloseBtn.addEventListener('click', closeDetailModal);
@@ -526,18 +589,16 @@
   });
 
   modalDeleteBtn.addEventListener('click', () => {
-    if (activeModalId) deleteReservation(activeModalId);
+    if (activeModalId) void deleteReservation(activeModalId);
   });
 
-  modalDuplicateBtn.addEventListener('click', () => {
-    const item = reservations.find((r) => r.id === activeModalId);
-    if (!item) return;
-    setSelectedRoom(item.roomId);
-    startTimeSelect.value = item.startTime;
-    endTimeSelect.value = item.endTime;
-    updateFormNotice();
-    closeDetailModal();
-    showToast(`회의실 ${item.roomId} ${item.startTime}–${item.endTime} 중복 예약 조건이 채워졌습니다.`);
+  window.addEventListener('storage', (e) => {
+    if (e.key !== null && e.key !== STORAGE_KEY) return;
+    reservations = loadReservations();
+    if (activeModalId && !reservations.some((item) => item.id === activeModalId)) {
+      closeDetailModal();
+    }
+    renderSchedule();
   });
 
   // Initialize
