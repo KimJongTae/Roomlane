@@ -19,6 +19,7 @@
     const hours = Number(match[1]);
     const minutes = Number(match[2]);
     if (hours < 0 || hours > 24 || minutes < 0 || minutes >= 60) return NaN;
+    if (hours === 24 && minutes > 0) return NaN;
     return hours * 60 + minutes;
   }
 
@@ -32,17 +33,26 @@
     return startA < endB && startB < endA;
   }
 
+  function isPlainObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+
   function findOverlappingReservations(reservations, roomId, startTime, endTime, excludeId) {
+    if (!Array.isArray(reservations)) return [];
     const startMin = timeToMinutes(startTime);
     const endMin = timeToMinutes(endTime);
     if (!Number.isFinite(startMin) || !Number.isFinite(endMin) || endMin <= startMin) {
       return [];
     }
     return reservations.filter((item) => {
+      if (!isPlainObject(item)) return false;
       if (item.roomId !== roomId) return false;
       if (excludeId && item.id === excludeId) return false;
       const itemStart = timeToMinutes(item.startTime);
       const itemEnd = timeToMinutes(item.endTime);
+      if (!Number.isFinite(itemStart) || !Number.isFinite(itemEnd) || itemEnd <= itemStart) {
+        return false;
+      }
       return intervalsOverlap(startMin, endMin, itemStart, itemEnd);
     });
   }
@@ -57,6 +67,7 @@
     }
 
     const enriched = roomReservations
+      .filter((item) => isPlainObject(item))
       .map((item, originalIndex) => ({
         item,
         originalIndex,
@@ -154,8 +165,10 @@
   }
 
   function countOverlappingItems(reservations) {
+    if (!Array.isArray(reservations)) return 0;
     const byRoom = new Map();
     for (const item of reservations) {
+      if (!isPlainObject(item) || typeof item.roomId !== 'string') continue;
       if (!byRoom.has(item.roomId)) byRoom.set(item.roomId, []);
       byRoom.get(item.roomId).push(item);
     }
@@ -176,8 +189,106 @@
     return `이미 예약된 시간과 겹칩니다 (회의실 ${roomId} · ${first.startTime}–${first.endTime} ${first.title}${extra}).`;
   }
 
+  function validateStoredReservations(data, validRooms = ROOMS) {
+    if (!Array.isArray(data)) {
+      return {
+        ok: false,
+        code: 'invalid_root',
+        message: '저장된 예약 데이터가 배열 형식이 아닙니다.',
+      };
+    }
+
+    const seenIds = new Set();
+    const normalized = [];
+
+    for (let i = 0; i < data.length; i += 1) {
+      const item = data[i];
+      if (!isPlainObject(item)) {
+        return {
+          ok: false,
+          code: 'invalid_item',
+          index: i,
+          message: `저장된 예약 항목(${i})이 올바른 객체가 아닙니다.`,
+        };
+      }
+
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!id || seenIds.has(id)) {
+        return {
+          ok: false,
+          code: id ? 'duplicate_id' : 'invalid_id',
+          index: i,
+          message: `저장된 예약 항목(${i})의 ID가 유효하지 않거나 중복되었습니다.`,
+        };
+      }
+      seenIds.add(id);
+
+      const roomId = typeof item.roomId === 'string' ? item.roomId.trim() : '';
+      if (!validRooms.includes(roomId)) {
+        return {
+          ok: false,
+          code: 'invalid_room',
+          index: i,
+          message: `저장된 예약 항목(${i})의 회의실 정보가 올바르지 않습니다.`,
+        };
+      }
+
+      const title = typeof item.title === 'string' ? item.title.trim() : '';
+      if (!title) {
+        return {
+          ok: false,
+          code: 'invalid_title',
+          index: i,
+          message: `저장된 예약 항목(${i})의 회의명이 비어 있습니다.`,
+        };
+      }
+
+      const booker = typeof item.booker === 'string' ? item.booker.trim() : '';
+      if (!booker) {
+        return {
+          ok: false,
+          code: 'invalid_booker',
+          index: i,
+          message: `저장된 예약 항목(${i})의 예약자 정보가 비어 있습니다.`,
+        };
+      }
+
+      const startMin = timeToMinutes(item.startTime);
+      const endMin = timeToMinutes(item.endTime);
+      if (!Number.isFinite(startMin) || !Number.isFinite(endMin) || endMin <= startMin) {
+        return {
+          ok: false,
+          code: 'invalid_time',
+          index: i,
+          message: `저장된 예약 항목(${i})의 시간 형식이 올바르지 않습니다.`,
+        };
+      }
+
+      if (item.createdAt !== undefined && (typeof item.createdAt !== 'number' || !Number.isFinite(item.createdAt))) {
+        return {
+          ok: false,
+          code: 'invalid_created_at',
+          index: i,
+          message: `저장된 예약 항목(${i})의 생성 시각이 올바르지 않습니다.`,
+        };
+      }
+
+      normalized.push({
+        id,
+        roomId,
+        title,
+        startTime: minutesToTime(startMin),
+        endTime: minutesToTime(endMin),
+        booker,
+        createdAt: item.createdAt === undefined ? 0 : item.createdAt,
+      });
+    }
+
+    return { ok: true, reservations: normalized };
+  }
+
   function validateReservationCandidate(candidate, validRooms = ROOMS) {
-    if (!candidate || typeof candidate !== 'object') {
+    if (!isPlainObject(candidate)) {
       return { ok: false, code: 'invalid_input', message: '예약 정보가 올바르지 않습니다.' };
     }
     const roomId = typeof candidate.roomId === 'string' ? candidate.roomId.trim() : '';
@@ -270,14 +381,14 @@
 
   function removeReservationById(reservations, id) {
     const current = Array.isArray(reservations) ? reservations : [];
-    const target = current.find((item) => item.id === id);
+    const target = current.find((item) => isPlainObject(item) && item.id === id);
     if (!target) {
       return { ok: false, code: 'not_found', reservations: current };
     }
     return {
       ok: true,
       removed: target,
-      reservations: current.filter((item) => item.id !== id),
+      reservations: current.filter((item) => !(isPlainObject(item) && item.id === id)),
     };
   }
 
@@ -293,6 +404,7 @@
     computeRoomLanes,
     countOverlappingItems,
     formatOverlapMessage,
+    validateStoredReservations,
     validateReservationCandidate,
     tryAddReservation,
     removeReservationById,

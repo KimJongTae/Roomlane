@@ -714,6 +714,14 @@ select {
   transform: translateY(1px);
 }
 
+.submit-btn:disabled,
+.reset-btn:disabled,
+.btn-danger:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  transform: none;
+}
+
 .submit-plus {
   font-size: 18px;
   font-weight: 400;

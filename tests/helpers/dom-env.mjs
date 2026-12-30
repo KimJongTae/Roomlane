@@ -52,7 +52,7 @@ class FakeElement {
     this.style = {};
     this.hidden = Boolean(attrs.hidden);
     this.disabled = Boolean(attrs.disabled);
-    this.value = attrs.value || '';
+    this._value = attrs.value || '';
     this.type = attrs.type || '';
     this.title = '';
     this.tabIndex = 0;
@@ -67,12 +67,28 @@ class FakeElement {
     }
   }
 
+  get value() {
+    return this._value;
+  }
+
+  set value(next) {
+    const str = String(next ?? '');
+    if (this.tagName === 'SELECT') {
+      const options = this.children.filter((c) => c.tagName === 'OPTION');
+      if (options.length > 0) {
+        const matched = options.some((opt) => opt.value === str);
+        this._value = matched ? str : '';
+        return;
+      }
+    }
+    this._value = str;
+  }
+
   set innerHTML(html) {
     this._innerHTML = String(html);
     this.children = [];
     if (!this._innerHTML.trim()) return;
 
-    // Minimal parser sufficient for card/modal templates used in app.js
     const classMatches = [...this._innerHTML.matchAll(/<(\w+)([^>]*)>/g)];
     for (const m of classMatches) {
       const tag = m[1];
@@ -94,6 +110,9 @@ class FakeElement {
   appendChild(child) {
     child.parentElement = this;
     this.children.push(child);
+    if (this.tagName === 'SELECT' && child.tagName === 'OPTION' && this._value === '') {
+      this._value = child.value;
+    }
     return child;
   }
 
@@ -117,6 +136,10 @@ class FakeElement {
 
   getAttribute(name) {
     return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
   }
 
   focus() {}
@@ -217,6 +240,17 @@ function matchesSelector(el, selector) {
   return el.tagName === selector.toUpperCase();
 }
 
+function parseSelectOptions(htmlText, selectId) {
+  const re = new RegExp(`<select[^>]*id="${selectId}"[^>]*>([\\s\\S]*?)<\\/select>`);
+  const match = re.exec(htmlText);
+  if (!match) return [];
+  const opts = [];
+  for (const m of match[1].matchAll(/<option[^>]*value="([^"]*)"[^>]*>([^<]*)<\/option>/g)) {
+    opts.push({ value: m[1], label: m[2] });
+  }
+  return opts;
+}
+
 function createFakeDocument(htmlText) {
   const root = new FakeElement('div', { id: '__root__' });
   const byId = new Map();
@@ -251,11 +285,22 @@ function createFakeDocument(htmlText) {
     });
   }
 
-  add(form, 'select', { id: 'titleSelect', value: '기획 회의' });
+  const titleSelect = add(form, 'select', { id: 'titleSelect' });
+  for (const opt of parseSelectOptions(htmlText, 'titleSelect')) {
+    add(titleSelect, 'option', { value: opt.value, textContent: opt.label });
+  }
+  titleSelect.value = '기획 회의';
+
   add(form, 'input', { id: 'titleCustomInput', hidden: true });
   add(form, 'select', { id: 'startTimeSelect' });
   add(form, 'select', { id: 'endTimeSelect' });
-  add(form, 'select', { id: 'bookerSelect', value: '이영희' });
+
+  const bookerSelect = add(form, 'select', { id: 'bookerSelect' });
+  for (const opt of parseSelectOptions(htmlText, 'bookerSelect')) {
+    add(bookerSelect, 'option', { value: opt.value, textContent: opt.label });
+  }
+  bookerSelect.value = '이영희';
+
   add(form, 'input', { id: 'bookerCustomInput', hidden: true });
   add(form, 'div', { id: 'formNotice', hidden: true });
   add(form, 'button', { id: 'submitBtn', type: 'submit' });
@@ -279,6 +324,7 @@ function createFakeDocument(htmlText) {
 
   return {
     root,
+    visibilityState: 'visible',
     getElementById(id) {
       return byId.get(id) || null;
     },
@@ -303,16 +349,344 @@ function createFakeDocument(htmlText) {
   };
 }
 
-export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs = 0 } = {}) {
+function cloneValue(val) {
+  if (val === undefined) return undefined;
+  return structuredClone(val);
+}
+
+export function createBrowserOrigin({
+  deliverStorageEvents = true,
+  deliverBroadcastEvents = true,
+  lockDelayMs = 0,
+  idbTxDelayMs = 0,
+} = {}) {
   const store = new Map();
+  const idbDatabases = new Map();
   const tabs = new Set();
+  const broadcastChannels = new Map();
   const lockQueues = new Map();
+  const pendingOps = new Set();
+
   let autoDeliverStorage = deliverStorageEvents;
+  let autoDeliverBroadcast = deliverBroadcastEvents;
   let storageWriteError = null;
+  let storageRemoveError = null;
+  let storageReadError = null;
+  let idbOpenError = null;
+  let idbWriteError = null;
+  let idbReadError = null;
 
   const htmlText = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
   const layoutSource = fs.readFileSync(path.join(ROOT_DIR, 'layout.js'), 'utf8');
   const appSource = fs.readFileSync(path.join(ROOT_DIR, 'app.js'), 'utf8');
+
+  function trackOp(promise) {
+    pendingOps.add(promise);
+    const cleanup = () => pendingOps.delete(promise);
+    promise.then(cleanup, cleanup);
+    return promise;
+  }
+
+  function getOrCreateDbState(dbName) {
+    if (!idbDatabases.has(dbName)) {
+      idbDatabases.set(dbName, {
+        name: dbName,
+        version: 0,
+        stores: new Map(),
+        txQueue: Promise.resolve(),
+      });
+    }
+    return idbDatabases.get(dbName);
+  }
+
+  function createFakeIndexedDB({ mode = 'normal', openError = null } = {}) {
+    if (mode === 'unavailable') return undefined;
+
+    return {
+      open(dbName, version = 1) {
+        if (mode === 'throw') {
+          const err = openError || new Error('SecurityError: IndexedDB access denied');
+          err.name = err.name || 'SecurityError';
+          throw err;
+        }
+
+        const req = {
+          result: null,
+          error: null,
+          onsuccess: null,
+          onerror: null,
+          onupgradeneeded: null,
+          onblocked: null,
+        };
+
+        const op = new Promise((resolve) => {
+          setTimeout(() => {
+            const effectiveErr = mode === 'error' ? openError || new Error('IndexedDB open failed') : idbOpenError;
+            if (effectiveErr) {
+              req.error = effectiveErr;
+              if (typeof req.onerror === 'function') {
+                req.onerror({ target: req });
+              }
+              resolve();
+              return;
+            }
+
+            const dbState = getOrCreateDbState(dbName);
+            const dbHandle = {
+              name: dbName,
+              get version() {
+                return dbState.version;
+              },
+              objectStoreNames: {
+                contains(name) {
+                  return dbState.stores.has(name);
+                },
+              },
+              onversionchange: null,
+              onclose: null,
+              createObjectStore(name) {
+                if (!dbState.stores.has(name)) {
+                  dbState.stores.set(name, new Map());
+                }
+                return {};
+              },
+              close() {},
+              transaction(storeNames, txMode = 'readonly') {
+                const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+                for (const name of names) {
+                  if (!dbState.stores.has(name)) {
+                    throw new Error(`Object store not found: ${name}`);
+                  }
+                }
+
+                const tx = {
+                  mode: txMode,
+                  error: null,
+                  oncomplete: null,
+                  onerror: null,
+                  onabort: null,
+                  _aborted: false,
+                  _ops: [],
+                  _started: false,
+                  abort() {
+                    this._aborted = true;
+                  },
+                  objectStore(storeName) {
+                    if (!names.includes(storeName)) {
+                      throw new Error(`Store ${storeName} not in transaction scope`);
+                    }
+                    return {
+                      get(key) {
+                        const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                        tx._ops.push({ type: 'get', storeName, key, req: r });
+                        return r;
+                      },
+                      put(value, key) {
+                        if (txMode !== 'readwrite') {
+                          throw new Error('ReadOnlyError');
+                        }
+                        const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                        tx._ops.push({ type: 'put', storeName, key, value: cloneValue(value), req: r });
+                        return r;
+                      },
+                      delete(key) {
+                        if (txMode !== 'readwrite') {
+                          throw new Error('ReadOnlyError');
+                        }
+                        const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                        tx._ops.push({ type: 'delete', storeName, key, req: r });
+                        return r;
+                      },
+                    };
+                  },
+                };
+
+                // Serialize readwrite transactions strictly across all tabs (atomic per origin)
+                const runTx = async () => {
+                  if (idbTxDelayMs > 0) {
+                    await new Promise((r) => setTimeout(r, idbTxDelayMs));
+                  }
+
+                  // Snapshot staging maps for transactional rollback on abort/error
+                  const staged = new Map();
+                  for (const name of names) {
+                    const orig = dbState.stores.get(name);
+                    const copy = new Map();
+                    for (const [k, v] of orig.entries()) {
+                      copy.set(k, cloneValue(v));
+                    }
+                    staged.set(name, copy);
+                  }
+
+                  try {
+                    let idx = 0;
+                    while (idx < tx._ops.length) {
+                      if (tx._aborted) break;
+                      const step = tx._ops[idx++];
+                      const map = staged.get(step.storeName);
+
+                      if (step.type === 'get') {
+                        if (idbReadError) {
+                          step.req.error = idbReadError;
+                          tx.error = idbReadError;
+                          tx._aborted = true;
+                          if (typeof step.req.onerror === 'function') {
+                            step.req.onerror({ target: step.req });
+                          }
+                          break;
+                        }
+                        step.req.result = map.has(step.key) ? cloneValue(map.get(step.key)) : undefined;
+                        if (typeof step.req.onsuccess === 'function') {
+                          step.req.onsuccess({ target: step.req });
+                        }
+                      } else if (step.type === 'put') {
+                        if (idbWriteError) {
+                          step.req.error = idbWriteError;
+                          tx.error = idbWriteError;
+                          tx._aborted = true;
+                          if (typeof step.req.onerror === 'function') {
+                            step.req.onerror({ target: step.req });
+                          }
+                          break;
+                        }
+                        map.set(step.key, cloneValue(step.value));
+                        step.req.result = step.key;
+                        if (typeof step.req.onsuccess === 'function') {
+                          step.req.onsuccess({ target: step.req });
+                        }
+                      } else if (step.type === 'delete') {
+                        if (idbWriteError) {
+                          step.req.error = idbWriteError;
+                          tx.error = idbWriteError;
+                          tx._aborted = true;
+                          if (typeof step.req.onerror === 'function') {
+                            step.req.onerror({ target: step.req });
+                          }
+                          break;
+                        }
+                        map.delete(step.key);
+                        step.req.result = undefined;
+                        if (typeof step.req.onsuccess === 'function') {
+                          step.req.onsuccess({ target: step.req });
+                        }
+                      }
+                    }
+
+                    if (tx._aborted) {
+                      if (tx.error && typeof tx.onerror === 'function') {
+                        tx.onerror({ target: tx });
+                      }
+                      if (typeof tx.onabort === 'function') {
+                        tx.onabort({ target: tx });
+                      }
+                      return;
+                    }
+
+                    // Commit staged changes atomically
+                    if (txMode === 'readwrite') {
+                      for (const name of names) {
+                        dbState.stores.set(name, staged.get(name));
+                      }
+                    }
+
+                    if (typeof tx.oncomplete === 'function') {
+                      tx.oncomplete({ target: tx });
+                    }
+                  } catch (err) {
+                    tx.error = err;
+                    tx._aborted = true;
+                    if (typeof tx.onerror === 'function') {
+                      tx.onerror({ target: tx });
+                    }
+                    if (typeof tx.onabort === 'function') {
+                      tx.onabort({ target: tx });
+                    }
+                  }
+                };
+
+                const scheduled = dbState.txQueue.then(
+                  () => new Promise((r) => setTimeout(r, 0)).then(runTx),
+                  () => new Promise((r) => setTimeout(r, 0)).then(runTx)
+                );
+                dbState.txQueue = scheduled.then(
+                  () => undefined,
+                  () => undefined
+                );
+                trackOp(scheduled);
+
+                return tx;
+              },
+            };
+
+            req.result = dbHandle;
+            if (version > dbState.version) {
+              dbState.version = version;
+              if (typeof req.onupgradeneeded === 'function') {
+                req.onupgradeneeded({ target: req });
+              }
+            }
+            if (typeof req.onsuccess === 'function') {
+              req.onsuccess({ target: req });
+            }
+            resolve();
+          }, 0);
+        });
+
+        trackOp(op);
+        return req;
+      },
+    };
+  }
+
+  function createBroadcastChannelClass() {
+    return class FakeBroadcastChannel {
+      constructor(name) {
+        this.name = name;
+        this.onmessage = null;
+        this._listeners = new Set();
+        this._closed = false;
+        if (!broadcastChannels.has(name)) {
+          broadcastChannels.set(name, new Set());
+        }
+        broadcastChannels.get(name).add(this);
+      }
+
+      addEventListener(type, fn) {
+        if (type === 'message') this._listeners.add(fn);
+      }
+
+      removeEventListener(type, fn) {
+        if (type === 'message') this._listeners.delete(fn);
+      }
+
+      postMessage(data) {
+        if (this._closed || !autoDeliverBroadcast) return;
+        const peers = broadcastChannels.get(this.name);
+        if (!peers) return;
+        const cloned = cloneValue(data);
+        for (const peer of [...peers]) {
+          if (peer === this || peer._closed) continue;
+          const p = new Promise((resolve) => {
+            setTimeout(() => {
+              if (!peer._closed) {
+                const evt = { data: cloneValue(cloned) };
+                if (typeof peer.onmessage === 'function') peer.onmessage(evt);
+                for (const fn of peer._listeners) fn(evt);
+              }
+              resolve();
+            }, 0);
+          });
+          trackOp(p);
+        }
+      }
+
+      close() {
+        this._closed = true;
+        const peers = broadcastChannels.get(this.name);
+        if (peers) peers.delete(this);
+      }
+    };
+  }
 
   function dispatchStorageToOthers(sourceTab, event) {
     if (!autoDeliverStorage) return;
@@ -331,7 +705,7 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
     });
     lockQueues.set(name, prev.then(() => current));
 
-    return prev.then(async () => {
+    const p = prev.then(async () => {
       try {
         if (lockDelayMs > 0) {
           await new Promise((r) => setTimeout(r, lockDelayMs));
@@ -341,29 +715,46 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
         release();
       }
     });
+    trackOp(p);
+    return p;
   }
 
   async function waitForLocks() {
-    // Allow synchronous event handlers to enqueue lock requests
     await Promise.resolve();
-    let drained = false;
-    while (!drained) {
-      const pending = Array.from(lockQueues.values());
-      if (pending.length === 0) break;
-      await Promise.all(pending);
-      await Promise.resolve();
-      const after = Array.from(lockQueues.values());
-      drained =
-        after.length === pending.length &&
-        after.every((p, idx) => p === pending[idx]);
+    for (let round = 0; round < 50; round += 1) {
+      const pendingLocks = Array.from(lockQueues.values());
+      const activeOps = Array.from(pendingOps);
+      if (pendingLocks.length === 0 && activeOps.length === 0) {
+        await new Promise((r) => setImmediate(r));
+        if (pendingOps.size === 0 && lockQueues.size === 0) break;
+      } else {
+        await Promise.allSettled([...pendingLocks, ...activeOps]);
+        await new Promise((r) => setImmediate(r));
+      }
     }
-    await new Promise((r) => setTimeout(r, 0));
   }
 
-  function openTab({ useWebLocks = true } = {}) {
+  function openTab({
+    useWebLocks = true,
+    locksRejectError = null,
+    indexedDBMode = 'normal',
+    indexedDBOpenError = null,
+    disableBroadcastChannel = false,
+  } = {}) {
     const document = createFakeDocument(htmlText);
     const windowListeners = new Map();
     const timers = new Set();
+    const createdChannels = [];
+
+    const BaseBC = disableBroadcastChannel ? undefined : createBroadcastChannelClass();
+    const WrappedBC = BaseBC
+      ? class extends BaseBC {
+          constructor(name) {
+            super(name);
+            createdChannels.push(this);
+          }
+        }
+      : undefined;
 
     const tab = {
       document,
@@ -371,6 +762,9 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
         for (const fn of windowListeners.get(type) || []) {
           fn(event);
         }
+      },
+      async waitForReady() {
+        await waitForLocks();
       },
       selectRoom(roomId) {
         const btn = document.querySelector(`[data-room-select="${roomId}"]`);
@@ -403,10 +797,13 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
           input.value = booker;
         }
       },
-      async submitBooking(params) {
+      triggerSubmitOnly(params) {
         if (params) this.fillForm(params);
         const form = document.getElementById('bookingForm');
         form.dispatchEvent({ type: 'submit', target: form });
+      },
+      async submitBooking(params) {
+        this.triggerSubmitOnly(params);
         await waitForLocks();
       },
       async deleteById(id) {
@@ -414,6 +811,13 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
         if (!card) throw new Error(`Card not found for id=${id}`);
         const deleteBtn = card.querySelector('.event-delete-btn');
         deleteBtn.click();
+        await waitForLocks();
+      },
+      async deleteViaModal(id) {
+        const card = document.querySelector(`[data-id="${id}"]`);
+        if (!card) throw new Error(`Card not found for id=${id}`);
+        card.click();
+        document.getElementById('modalDeleteBtn').click();
         await waitForLocks();
       },
       async reset() {
@@ -435,12 +839,15 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
       cleanup() {
         for (const id of timers) clearTimeout(id);
         timers.clear();
+        for (const ch of createdChannels) ch.close();
+        createdChannels.length = 0;
         tabs.delete(tab);
       },
     };
 
     const localStorage = {
       getItem(key) {
+        if (storageReadError) throw storageReadError;
         return store.has(key) ? store.get(key) : null;
       },
       setItem(key, value) {
@@ -451,6 +858,7 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
         dispatchStorageToOthers(tab, { key, oldValue, newValue });
       },
       removeItem(key) {
+        if (storageRemoveError) throw storageRemoveError;
         const existed = store.has(key);
         const oldValue = existed ? store.get(key) : null;
         store.delete(key);
@@ -459,10 +867,28 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
         }
       },
       clear() {
+        if (storageRemoveError) throw storageRemoveError;
         store.clear();
         dispatchStorageToOthers(tab, { key: null, oldValue: null, newValue: null });
       },
     };
+
+    const fakeIndexedDB = createFakeIndexedDB({
+      mode: indexedDBMode,
+      openError: indexedDBOpenError,
+    });
+
+    const navigatorObj = locksRejectError
+      ? {
+          locks: {
+            request() {
+              return Promise.reject(locksRejectError);
+            },
+          },
+        }
+      : useWebLocks
+        ? { locks: { request: requestLock } }
+        : {};
 
     const windowObj = {
       addEventListener(type, fn) {
@@ -475,13 +901,17 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
         const idx = list.indexOf(fn);
         if (idx >= 0) list.splice(idx, 1);
       },
+      indexedDB: fakeIndexedDB,
+      BroadcastChannel: WrappedBC,
     };
 
     const sandbox = {
       window: windowObj,
       document,
       localStorage,
-      navigator: useWebLocks ? { locks: { request: requestLock } } : {},
+      indexedDB: fakeIndexedDB,
+      BroadcastChannel: WrappedBC,
+      navigator: navigatorObj,
       CSS: { escape: (s) => String(s) },
       crypto: globalThis.crypto,
       Date,
@@ -495,6 +925,7 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
       String,
       Boolean,
       Error,
+      TypeError,
       console,
       setTimeout(fn, ms) {
         const id = setTimeout(() => {
@@ -529,8 +960,26 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
     setDeliverStorageEvents(enabled) {
       autoDeliverStorage = enabled;
     },
+    setDeliverBroadcastEvents(enabled) {
+      autoDeliverBroadcast = enabled;
+    },
     setStorageWriteError(err) {
       storageWriteError = err;
+    },
+    setStorageRemoveError(err) {
+      storageRemoveError = err;
+    },
+    setStorageReadError(err) {
+      storageReadError = err;
+    },
+    setIndexedDBOpenError(err) {
+      idbOpenError = err;
+    },
+    setIndexedDBWriteError(err) {
+      idbWriteError = err;
+    },
+    setIndexedDBReadError(err) {
+      idbReadError = err;
     },
     getRawStorage(key = 'roomlane_reservations_v1') {
       return store.has(key) ? store.get(key) : null;
@@ -538,7 +987,23 @@ export function createBrowserOrigin({ deliverStorageEvents = true, lockDelayMs =
     setRawStorage(value, key = 'roomlane_reservations_v1') {
       store.set(key, typeof value === 'string' ? value : JSON.stringify(value));
     },
+    getIdbRecord(dbName = 'roomlane_db_v1', storeName = 'reservations_state', key = 'current') {
+      const db = idbDatabases.get(dbName);
+      if (!db || !db.stores.has(storeName)) return undefined;
+      const val = db.stores.get(storeName).get(key);
+      return val === undefined ? undefined : cloneValue(val);
+    },
+    setIdbRecord(record, dbName = 'roomlane_db_v1', storeName = 'reservations_state', key = 'current') {
+      const db = getOrCreateDbState(dbName);
+      if (db.version < 1) db.version = 1;
+      if (!db.stores.has(storeName)) db.stores.set(storeName, new Map());
+      db.stores.get(storeName).set(key, cloneValue(record));
+    },
     getStoredReservations(key = 'roomlane_reservations_v1') {
+      const idbRec = this.getIdbRecord();
+      if (idbRec && Array.isArray(idbRec.items)) {
+        return idbRec.items;
+      }
       const raw = store.get(key);
       return raw ? JSON.parse(raw) : null;
     },
