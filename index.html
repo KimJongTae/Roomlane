@@ -18,8 +18,9 @@
       <header class="schedule-header">
         <div class="schedule-header-left">
           <h1 class="schedule-title">일간 시간표</h1>
-          <span id="reservationCount" class="schedule-count">예약 5건</span>
+          <span id="reservationCount" class="schedule-count">불러오는 중...</span>
           <span id="overlapBadge" class="overlap-summary-pill" hidden></span>
+          <span id="readOnlyBadge" class="readonly-summary-pill" hidden>읽기 전용</span>
         </div>
         <div class="schedule-hours" aria-label="운영 시간">09:00 — 17:00</div>
       </header>
@@ -184,8 +185,15 @@
             />
           </div>
 
-          <!-- Non-blocking overlap status or validation message -->
+          <!-- Overlap conflict or validation message -->
           <div id="formNotice" class="form-notice" role="status" aria-live="polite" hidden></div>
+
+          <!-- Non-destructive backup action for protected legacy/corrupted data -->
+          <div id="storageBlockActions" class="storage-block-actions" hidden>
+            <button type="button" id="backupDataBtn" class="backup-btn">
+              기존 데이터 백업 (JSON)
+            </button>
+          </div>
 
           <button type="submit" id="submitBtn" class="submit-btn">
             <span>예약 등록</span>
@@ -248,7 +256,6 @@
         </div>
       </dl>
       <div class="modal-actions">
-        <button type="button" id="modalDuplicateBtn" class="btn-secondary">같은 시간 중복 예약</button>
         <button type="button" id="modalDeleteBtn" class="btn-danger">예약 삭제</button>
       </div>
     </div>
